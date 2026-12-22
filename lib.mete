@@ -1,0 +1,21 @@
+// lib.mete — web fonts for any Mete program.
+//
+//     const woff2 := @import("woff2")
+//
+//     let f := try std.font.parse(bytes)
+//     for s in woff2.slices(f) {                 // latin, cyrillic, ...
+//         let part := woff2.encode(try woff2.cut(f, s.chars))
+//     }
+//     let all := woff2.encode(bytes)             // or the whole font
+
+const std := @import("std")
+
+/// A font's file (TTF, OTF) as WOFF2; empty for what is not one.
+pub const encode := @import("encode.mete").encode
+/// A font with only some characters, its kerning, ligatures and axes kept.
+pub const cut := @import("cut.mete").cut
+/// A font's characters by script, as pages need them.
+pub const slices := @import("slices.mete").slices
+pub const Slice := @import("slices.mete").Slice
+/// `unicode-range`'s text for characters in order.
+pub const ranges := @import("slices.mete").ranges

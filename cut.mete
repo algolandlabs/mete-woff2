@@ -1,0 +1,267 @@
+// cut.mete — a font with only some of its characters, for a page.
+//
+// Input: a font and characters. Output: a font file. The glyphs a text of
+// those characters cannot show are emptied, not taken out: each keeps its
+// number, so the tables that speak of glyphs by number — kerning (GPOS),
+// ligatures (GSUB), the axes of a variable font (gvar, HVAR) — stay as they
+// are. (An empty glyph costs nearly nothing once packed.)
+
+const std := @import("std")
+const font := std.font
+const read := font.read
+const kerning := @import("kerning.mete")
+const reach := @import("reach.mete")
+const sfnt := @import("sfnt.mete")
+
+// Tables a page has no use for: a signature that no longer holds, sizes in
+// pixels for old screens, an editor's own.
+const DROPPED := ["DSIG", "hdmx", "VDMX", "LTSH", "PCLT", "FFTM", "TTFA", "meta", "EBDT", "EBLC", "EBSC"]
+// Tables that make glyphs of glyphs in ways not followed here.
+const WHOLE := ["COLR", "SVG ", "MATH", "morx", "mort", "CFF2", "Silf"]
+
+/// `f` with the characters `chars` only. A font of coloured glyphs or of
+/// mathematics keeps every glyph.
+pub fn cut(f: font.Font, chars: []i64) -> font.FontError![..]u8 {
+	let mut from: [..]i64
+	let mut pairs: [..](i64, i64)
+	for c in chars {
+		if let g := f.glyph(c) {
+			from.append(g)
+			pairs.append((c, g))
+		}
+	}
+	let mut whole := false
+	for t in WHOLE {
+		whole = whole or f.has(t)
+	}
+	let mut out: [..]sfnt.Table
+	let mut keep := reach.reached(f, from)
+	if whole {
+		for i in 0..len(keep) {
+			keep[i] = true
+		}
+	}
+	for t in sfnt.tags(f) {
+		if DROPPED.contains(t) or t == "loca" {
+			continue
+		}
+		if t == "cmap" {
+			out.append(sfnt.Table{tag: t, data: cmap(pairs)})
+		} else if t == "glyf" {
+			let glyf, loca := outlines(f, keep)
+			out.append(sfnt.Table{tag: t, data: glyf})
+			out.append(sfnt.Table{tag: "loca", data: loca})
+		} else if t == "gvar" {
+			out.append(sfnt.Table{tag: t, data: variations(f, keep)})
+		} else if t == "CFF " and not whole {
+			// (std empties a CFF font's glyphs the same way.)
+			let mut ids: [..]i64
+			for g in 0..len(keep) {
+				if keep[g] {
+					ids.append(g)
+				}
+			}
+			let s := try font.subset.subset(f, ids)
+			let small := try font.parse(s.bytes)
+			out.append(sfnt.Table{tag: t, data: sfnt.table(small, t)})
+		} else if t == "GPOS" {
+			out.append(sfnt.Table{tag: t, data: kerning.cut(sfnt.table(f, t), keep)})
+		} else if t == "hmtx" {
+			out.append(sfnt.Table{tag: t, data: widths(f, keep)})
+		} else if t == "post" {
+			// Version 3: no names of glyphs.
+			let mut p := sfnt.table(f, t)
+			while len(p) > 32 {
+				p.pop()
+			}
+			sfnt.set32(p, 0, 0x00030000)
+			out.append(sfnt.Table{tag: t, data: p})
+		} else if t == "head" {
+			// (`loca` with 32-bit places.)
+			let mut h := sfnt.table(f, t)
+			if not f.cff {
+				sfnt.set16(h, 50, 1)
+			}
+			out.append(sfnt.Table{tag: t, data: h})
+		} else {
+			out.append(sfnt.Table{tag: t, data: sfnt.table(f, t)})
+		}
+	}
+	sfnt.file(out, f.cff)
+}
+
+// `glyf` and `loca`, those not kept empty.
+fn outlines(f: font.Font, keep: []bool) -> ([..]u8, [..]u8) {
+	let d := f.bytes()
+	let mut glyf: [..]u8
+	let mut loca: [..]u8
+	for g in 0..len(keep) {
+		sfnt.put32(loca, len(glyf))
+		if keep[g] {
+			let at, n := f.glyf_range(g)
+			glyf.append_all(d[at..at + n])
+			while len(glyf) % 4 != 0 {
+				glyf.append(0)
+			}
+		}
+	}
+	sfnt.put32(loca, len(glyf))
+	(glyf, loca)
+}
+
+// `hmtx`, those not kept without a width.
+fn widths(f: font.Font, keep: []bool) -> [..]u8 {
+	let mut t := sfnt.table(f, "hmtx")
+	let wide := read.u16(sfnt.table(f, "hhea"), 34)
+	for g in 0..len(keep) {
+		if keep[g] {
+			continue
+		}
+		if g < wide {
+			// (The last width is that of all after it.)
+			if g < wide - 1 {
+				sfnt.set32(t, g * 4, 0)
+			}
+		} else {
+			sfnt.set16(t, wide * 4 + (g - wide) * 2, 0)
+		}
+	}
+	t
+}
+
+// `gvar`, the variations of those not kept left out.
+fn variations(f: font.Font, keep: []bool) -> [..]u8 {
+	let t := sfnt.table(f, "gvar")
+	if len(t) < 20 {
+		return t
+	}
+	let axes := read.u16(t, 4)
+	let shared := read.u16(t, 6)
+	let shared_at := read.u32(t, 8)
+	let n := read.u16(t, 12)
+	let long := read.u16(t, 14) & 1 == 1
+	let data := read.u32(t, 16)
+	let place := fn(i: i64) -> i64 { if long { read.u32(t, 20 + i * 4) } else { read.u16(t, 20 + i * 2) * 2 } }
+	if not read.fits(t, 20, (n + 1) * if long { 4 } else { 2 }) or not read.fits(t, shared_at, shared * axes * 2) {
+		return t
+	}
+	let mut out: [..]u8
+	out.append_all(t[0..16])
+	sfnt.set16(out, 14, 1)
+	let first := 20 + (n + 1) * 4
+	sfnt.set32(out, 8, first)
+	sfnt.put32(out, first + shared * axes * 2)
+	let mut body: [..]u8
+	for g in 0..n {
+		sfnt.put32(out, len(body))
+		let from := place(g)
+		let to := place(g + 1)
+		if g < len(keep) and keep[g] and to > from and read.fits(t, data + from, to - from) {
+			body.append_all(t[data + from..data + to])
+			while len(body) % 4 != 0 {
+				body.append(0)
+			}
+		}
+	}
+	sfnt.put32(out, len(body))
+	out.append_all(t[shared_at..shared_at + shared * axes * 2])
+	out.append_all(body)
+	out
+}
+
+// Runs of characters whose glyphs follow each other: first, last, first glyph.
+fn runs(pairs: [](i64, i64)) -> [..](i64, i64, i64) {
+	let mut out: [..](i64, i64, i64)
+	for p in pairs {
+		if len(out) > 0 {
+			let l := out[len(out) - 1]
+			if p.0 == l.1 + 1 and p.1 == l.2 + p.0 - l.0 {
+				out[len(out) - 1] = (l.0, p.0, l.2)
+				continue
+			}
+		}
+		out.append((p.0, p.0, p.1))
+	}
+	out
+}
+
+// Characters to glyphs: format 4 (those of 16 bits), format 12 when there are
+// others.
+fn cmap(pairs: [](i64, i64)) -> [..]u8 {
+	let mut low: [..](i64, i64)
+	for p in pairs {
+		if p.0 < 0xffff {
+			low.append(p)
+		}
+	}
+	let wide := len(low) < len(pairs)
+	let mut segs := runs(low)
+	segs.append((0xffff, 0xffff, 0))
+	let n := len(segs)
+	let mut out: [..]u8
+	sfnt.put16(out, 0)
+	sfnt.put16(out, if wide { 2 } else { 1 })
+	let first := if wide { 20 } else { 12 }
+	sfnt.put16(out, 3)
+	sfnt.put16(out, 1)
+	sfnt.put32(out, first)
+	let four := 16 + n * 8
+	if wide {
+		sfnt.put16(out, 3)
+		sfnt.put16(out, 10)
+		sfnt.put32(out, first + four)
+	}
+	let mut pow := 1
+	let mut log := 0
+	while pow * 2 <= n {
+		pow *= 2
+		log += 1
+	}
+	for v in [4, four, 0, n * 2, pow * 2, log, n * 2 - pow * 2] {
+		sfnt.put16(out, v)
+	}
+	for s in segs {
+		sfnt.put16(out, s.1)
+	}
+	sfnt.put16(out, 0)
+	for s in segs {
+		sfnt.put16(out, s.0)
+	}
+	for s in segs {
+		sfnt.put16(out, if s.0 == 0xffff { 1 } else { (s.2 - s.0) & 0xffff })
+	}
+	for _ in segs {
+		sfnt.put16(out, 0)
+	}
+	if wide {
+		let all := runs(pairs)
+		sfnt.put16(out, 12)
+		sfnt.put16(out, 0)
+		sfnt.put32(out, 16 + len(all) * 12)
+		sfnt.put32(out, 0)
+		sfnt.put32(out, len(all))
+		for s in all {
+			sfnt.put32(out, s.0)
+			sfnt.put32(out, s.1)
+			sfnt.put32(out, s.2)
+		}
+	}
+	out
+}
+
+// --- Tests ---------------------------------------------------------------------------
+
+test "a cut font: the same letters, widths and numbers, nothing else" {
+	let f := font.regular()
+	let g := try font.parse(try cut(f, ['A' as i64, 'f' as i64, 'i' as i64, 0xc1]))
+	assert(g.glyph_count == f.glyph_count and g.glyph('B' as i64) == none)
+	for c in ['A' as i64, 'f' as i64, 0xc1] {
+		let k := f.glyph(c) else 0
+		let now := g.glyph(c) else -1
+		assert(now == k and g.advance(k) == f.advance(k))
+		assert(font.outline(g, k).svg() == font.outline(f, k).svg())
+	}
+	let b := f.glyph('B' as i64) else 0
+	assert(font.outline(g, b).is_empty())
+	assert(font.measure(g, "AfiAÁ", 100.0) == font.measure(f, "AfiAÁ", 100.0))
+}

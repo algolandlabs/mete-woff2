@@ -1,0 +1,122 @@
+// sfnt.mete — a font file's tables, read and put together (OpenType, "Font
+// file").
+
+const std := @import("std")
+const font := std.font
+const read := font.read
+
+/// A table and its name.
+pub struct Table {
+	pub tag: str
+	pub data: [..]u8
+}
+
+/// The names of `f`'s tables, in its order.
+pub fn tags(f: font.Font) -> [..]str {
+	let d := f.bytes()
+	let mut out: [..]str
+	if not read.fits(d, 0, 12) {
+		return out
+	}
+	for i in 0..read.u16(d, 4) {
+		if read.fits(d, 12 + 16 * i, 16) {
+			let t := read.tag(d, 12 + 16 * i)
+			if f.has(t) and not out.contains(t) {
+				out.append(t)
+			}
+		}
+	}
+	out
+}
+
+/// `f`'s table `tag`, empty when it has none.
+pub fn table(f: font.Font, tag: str) -> [..]u8 {
+	let mut out: [..]u8
+	if let t := f.table(tag) {
+		let d := f.bytes()
+		if read.fits(d, t.0, t.1) {
+			out.append_all(d[t.0..t.0 + t.1])
+		}
+	}
+	out
+}
+
+/// `v` in two bytes, the high one first.
+pub fn put16(out: mut [..]u8, v: i64) {
+	out.append(((v >> 8) & 0xff) as u8)
+	out.append((v & 0xff) as u8)
+}
+
+/// `v` in four.
+pub fn put32(out: mut [..]u8, v: i64) {
+	put16(out, v >> 16)
+	put16(out, v)
+}
+
+/// `v` in the two bytes at `at`.
+pub fn set16(b: mut [..]u8, at: i64, v: i64) {
+	if at + 2 <= len(b) {
+		b[at] = ((v >> 8) & 0xff) as u8
+		b[at + 1] = (v & 0xff) as u8
+	}
+}
+
+/// `v` in the four at `at`.
+pub fn set32(b: mut [..]u8, at: i64, v: i64) {
+	set16(b, at, v >> 16)
+	set16(b, at + 2, v)
+}
+
+fn checksum(b: []u8) -> i64 {
+	let mut sum := 0
+	let mut i := 0
+	while i < len(b) {
+		for k in 0..4 {
+			sum += (if i + k < len(b) { b[i + k] as i64 } else { 0 }) << (24 - 8 * k)
+		}
+		i += 4
+	}
+	sum & 0xffffffff
+}
+
+/// The file of `tables` (sorted here by name, as the format asks).
+pub fn file(tables: own [..]Table, cff: bool) -> [..]u8 {
+	let mut ts := tables
+	ts.sort_by(fn(a: Table, b: Table) -> Order { a.tag.cmp(b.tag) })
+	let n := len(ts)
+	let mut out: [..]u8
+	put32(out, if cff { 0x4F54544F } else { 0x00010000 })
+	put16(out, n)
+	let mut pow := 1
+	let mut log := 0
+	while pow * 2 <= n {
+		pow *= 2
+		log += 1
+	}
+	put16(out, pow * 16)
+	put16(out, log)
+	put16(out, n * 16 - pow * 16)
+	let mut at := 12 + 16 * n
+	let mut head := -1
+	for i in 0..n {
+		if ts[i].tag == "head" {
+			set32(ts[i].data, 8, 0)
+			head = at
+		}
+		out.append_all(ts[i].tag.bytes())
+		put32(out, checksum(ts[i].data))
+		put32(out, at)
+		put32(out, len(ts[i].data))
+		at += (len(ts[i].data) + 3) / 4 * 4
+	}
+	for t in ts {
+		out.append_all(t.data)
+		while len(out) % 4 != 0 {
+			out.append(0)
+		}
+	}
+	if head >= 0 {
+		set32(out, head + 8, (0xB1B0AFBA - checksum(out)) & 0xffffffff)
+	}
+	out
+}

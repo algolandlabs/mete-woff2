@@ -1,0 +1,23 @@
+// tool.mete — `tool FONT OUTDIR`: the font whole and by script, as WOFF2, and
+// each as TTF; what each weighs.
+const std := @import("std")
+const woff2 := @import("../lib.mete")
+
+fn main() -> ! {
+	let a := std.os.args()
+	let bytes := try std.fs.read_file(a[1])
+	let f := std.font.parse(bytes) else |e| panic(std.font.describe(e))
+	try std.fs.create_dir_all(a[2])
+	let t0 := std.time.now()
+	let whole := woff2.encode(bytes)
+	print("{f.family}: {f.glyph_count} glyphs, {len(bytes)} bytes; whole {len(whole)}, {(std.time.now() - t0) / 1000000} ms")
+	try std.fs.write_file("{a[2]}/whole.woff2", whole)
+	for s in woff2.slices(f) {
+		let t := std.time.now()
+		let ttf := woff2.cut(f, s.chars) else |e| panic(std.font.describe(e))
+		let w := woff2.encode(ttf)
+		print("  {s.name}: {len(s.chars)} characters, ttf {len(ttf)}, woff2 {len(w)}, {(std.time.now() - t) / 1000000} ms")
+		try std.fs.write_file("{a[2]}/{s.name}.ttf", ttf)
+		try std.fs.write_file("{a[2]}/{s.name}.woff2", w)
+	}
+}

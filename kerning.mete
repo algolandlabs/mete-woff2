@@ -1,0 +1,262 @@
+// kerning.mete — GPOS (kerning, marks on letters) without what it says of
+// glyphs a font no longer has.
+//
+// Input: the table and which glyphs are kept. Output: the table, every part
+// where it was: what is of the others is zeros, which pack to nothing. (Moving
+// the parts would mean writing each kind of the table again.) What two share
+// stays when one of them is kept.
+
+const std := @import("std")
+const font := std.font
+const read := font.read
+const sfnt := @import("sfnt.mete")
+
+struct Table {
+	d: [..]u8
+	keep: [..]bool
+	// Bytes something kept uses, and the places that others do.
+	live: [..]bool
+	dead: [..](i64, i64) = []
+	done: map[i64]bool = {}
+	fits: bool = true
+
+	fn u16(mut self, at: i64) -> i64 {
+		if read.fits(self.d[..], at, 2) {
+			return read.u16(self.d[..], at)
+		}
+		self.fits = false
+		0
+	}
+
+	fn has(self, g: i64) -> bool {
+		g < len(self.keep) and self.keep[g]
+	}
+
+	fn mark(mut self, kept: bool, at: i64, n: i64) {
+		if not read.fits(self.d[..], at, n) {
+			self.fits = false
+			return
+		}
+		if not kept {
+			self.dead.append((at, n))
+			return
+		}
+		for i in at..at + n {
+			self.live[i] = true
+		}
+	}
+
+	fn covered(mut self, at: i64) -> [..]i64 {
+		let mut out: [..]i64
+		let n := self.u16(at + 2)
+		let one := self.u16(at) == 1
+		for i in 0..n {
+			if one {
+				out.append(self.u16(at + 4 + i * 2))
+				continue
+			}
+			let from := self.u16(at + 4 + i * 6)
+			let to := self.u16(at + 6 + i * 6)
+			if to >= len(self.keep) or to < from {
+				self.fits = false
+				return out
+			}
+			for g in from..to + 1 {
+				out.append(g)
+			}
+		}
+		out
+	}
+
+	// Which classes of the class table at `at` have a kept glyph (class 0:
+	// all glyphs not named; taken as kept).
+	fn classes(mut self, at: i64, count: i64) -> [..]bool {
+		let mut out: [..]bool
+		for i in 0..count {
+			out.append(i == 0)
+		}
+		if self.u16(at) == 1 {
+			let first := self.u16(at + 2)
+			for i in 0..self.u16(at + 4) {
+				let c := self.u16(at + 6 + i * 2)
+				if c < count and self.has(first + i) {
+					out[c] = true
+				}
+			}
+			return out
+		}
+		for i in 0..self.u16(at + 2) {
+			let r := at + 4 + i * 6
+			let c := self.u16(r + 4)
+			let from := self.u16(r)
+			let to := self.u16(r + 2)
+			if c < count and not out[c] {
+				for g in from..to + 1 {
+					out[c] = out[c] or self.has(g)
+				}
+			}
+		}
+		out
+	}
+
+	fn subtable(mut self, kind: i64, at: i64) {
+		if at in self.done {
+			return
+		}
+		self.done[at] = true
+		let form := self.u16(at)
+		if kind == 9 {
+			if read.fits(self.d[..], at + 4, 4) and self.u16(at + 2) != 9 {
+				self.subtable(self.u16(at + 2), at + read.u32(self.d[..], at + 4))
+			}
+		} else if kind == 2 and form == 1 {
+			self.pairs(at)
+		} else if kind == 2 and form == 2 {
+			self.squares(at)
+		} else if (kind == 4 or kind == 6) and form == 1 {
+			self.anchors(at)
+		}
+	}
+
+	// Pairs by glyph: a list for each first one.
+	fn pairs(mut self, at: i64) {
+		let size := 2 + 2 * (ones(self.u16(at + 4)) + ones(self.u16(at + 6)))
+		let cov := self.u16(at + 2)
+		let firsts := self.covered(at + cov)
+		for i in 0..self.u16(at + 8) {
+			let set := at + self.u16(at + 10 + i * 2)
+			if set in self.done {
+				continue
+			}
+			let n := self.u16(set)
+			if i >= len(firsts) or not read.fits(self.d[..], set, 2 + n * size) {
+				self.fits = false
+				return
+			}
+			// (Shared: kept when any of its firsts is.)
+			let mut used := false
+			for k in 0..len(firsts) {
+				if at + self.u16(at + 10 + k * 2) == set {
+					used = used or self.has(firsts[k])
+				}
+			}
+			self.done[set] = true
+			// Those kept moved together, the rest zeros.
+			let mut to := set + 2
+			for k in 0..n {
+				let from := set + 2 + k * size
+				let second := self.u16(from)
+				if used and self.has(second) {
+					for b in 0..size {
+						self.d[to + b] = self.d[from + b]
+					}
+					to += size
+				}
+			}
+			sfnt.set16(self.d, set, (to - set - 2) / size)
+			for b in to..set + 2 + n * size {
+				self.d[b] = 0
+			}
+		}
+	}
+
+	// Pairs by class: a square of values.
+	fn squares(mut self, at: i64) {
+		let size := 2 * (ones(self.u16(at + 4)) + ones(self.u16(at + 6)))
+		let rows := self.u16(at + 12)
+		let columns := self.u16(at + 14)
+		if not read.fits(self.d[..], at + 16, rows * columns * size) {
+			self.fits = false
+			return
+		}
+		let c1 := self.u16(at + 8)
+		let c2 := self.u16(at + 10)
+		let r := self.classes(at + c1, rows)
+		let c := self.classes(at + c2, columns)
+		for y in 0..rows {
+			for x in 0..columns {
+				if not (r[y] and c[x]) {
+					for b in 0..size {
+						self.d[at + 16 + (y * columns + x) * size + b] = 0
+					}
+				}
+			}
+		}
+	}
+
+	// Marks and the letters (or marks) they sit on: points of each.
+	fn anchors(mut self, at: i64) {
+		let marks_at := self.u16(at + 2)
+		let bases_at := self.u16(at + 4)
+		let marks := self.covered(at + marks_at)
+		let bases := self.covered(at + bases_at)
+		let classes := self.u16(at + 6)
+		let ms := at + self.u16(at + 8)
+		let bs := at + self.u16(at + 10)
+		for i in 0..self.u16(ms) {
+			let o := self.u16(ms + 4 + i * 4)
+			self.anchor(i < len(marks) and self.has(marks[i]), ms, o)
+		}
+		for i in 0..self.u16(bs) {
+			let kept := i < len(bases) and self.has(bases[i])
+			for c in 0..classes {
+				let place := bs + 2 + (i * classes + c) * 2
+				let o := self.u16(place)
+				if o == 0 {
+					continue
+				}
+				self.anchor(kept, bs, o)
+				if not kept {
+					sfnt.set16(self.d, place, 0)
+				}
+			}
+		}
+	}
+
+	fn anchor(mut self, kept: bool, from: i64, o: i64) {
+		if o == 0 {
+			return
+		}
+		let form := self.u16(from + o)
+		self.mark(kept, from + o, if form == 1 { 6 } else if form == 2 { 8 } else { 10 })
+	}
+}
+
+// How many bits of `v` are 1: the values a pair has.
+fn ones(v: i64) -> i64 {
+	let mut n := 0
+	for i in 0..16 {
+		n += (v >> i) & 1
+	}
+	n
+}
+
+/// `gpos` with only what is of glyphs in `keep`; as it was when a part of it
+/// is not where it says.
+pub fn cut(gpos: own [..]u8, keep: []bool) -> [..]u8 {
+	let mut live: [..]bool
+	for _ in gpos {
+		live.append(false)
+	}
+	let mut t := Table{d: gpos.clone(), keep: keep.clone(), live: live}
+	let list := t.u16(8)
+	for i in 0..t.u16(list) {
+		let l := list + t.u16(list + 2 + i * 2)
+		for k in 0..t.u16(l + 4) {
+			let kind := t.u16(l)
+			let place := t.u16(l + 6 + k * 2)
+			t.subtable(kind, l + place)
+		}
+	}
+	if not t.fits {
+		return gpos
+	}
+	for p in t.dead {
+		for i in p.0..p.0 + p.1 {
+			if not t.live[i] {
+				t.d[i] = 0
+			}
+		}
+	}
+	t.d
+}

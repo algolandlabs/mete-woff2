@@ -1,0 +1,163 @@
+// slices.mete — a font's characters by script: a browser asks for a file of
+// `@font-face` only when the page has a character of its `unicode-range`, so
+// a page in Latin letters does not load the Cyrillic ones.
+//
+// Input: a font. Output: its slices, about the ranges Google Fonts serves by;
+// what is in none of them is the last, `rest`. No character is lost.
+
+const std := @import("std")
+const font := std.font
+
+/// A script's characters that a font has.
+pub struct Slice {
+	pub name: str
+	/// In order.
+	pub chars: [..]i64
+}
+
+struct Script {
+	name: str
+	ranges: [..](i64, i64)
+}
+
+// A slice has at least so many characters of its own.
+const LEAST := 12
+
+const VIETNAMESE := [(0x0102, 0x0103), (0x0110, 0x0111), (0x0128, 0x0129), (0x0168, 0x0169), (0x01A0, 0x01A1), (0x01AF, 0x01B0), (0x0300, 0x0301), (0x0303, 0x0304), (0x0308, 0x0309), (0x0323, 0x0323), (0x0329, 0x0329), (0x1EA0, 0x1EF9), (0x20AB, 0x20AB)]
+const LATIN := [(0x0000, 0x00FF), (0x0131, 0x0131), (0x0152, 0x0153), (0x02BB, 0x02BC), (0x02C6, 0x02C6), (0x02DA, 0x02DA), (0x02DC, 0x02DC), (0x0304, 0x0304), (0x0308, 0x0308), (0x0329, 0x0329), (0x2000, 0x206F), (0x20AC, 0x20AC), (0x2122, 0x2122), (0x2190, 0x2193), (0x2212, 0x2212), (0x2215, 0x2215), (0xFEFF, 0xFEFF), (0xFFFD, 0xFFFD)]
+const LATIN_EXT := [(0x0100, 0x02BA), (0x02BD, 0x02C5), (0x02C7, 0x02CC), (0x02CE, 0x02D7), (0x02DD, 0x02FF), (0x0300, 0x0308), (0x1D00, 0x1DBF), (0x1E00, 0x1E9F), (0x1EF2, 0x1EFF), (0x2020, 0x2020), (0x20A0, 0x20AB), (0x20AD, 0x20C0), (0x2113, 0x2113), (0x2C60, 0x2C7F), (0xA720, 0xA7FF)]
+// (With the letters of Uzbek, Kazakh, Kyrgyz and Tajik, which Google's leaves
+// to `cyrillic-ext`: their every word would be of two files.)
+const CYRILLIC := [(0x0301, 0x0301), (0x0400, 0x045F), (0x0490, 0x0493), (0x049A, 0x049B), (0x04A2, 0x04A3), (0x04AE, 0x04B3), (0x04B6, 0x04B7), (0x04BA, 0x04BB), (0x04D8, 0x04D9), (0x04E2, 0x04E3), (0x04E8, 0x04E9), (0x04EE, 0x04EF), (0x2116, 0x2116)]
+const CYRILLIC_EXT := [(0x0460, 0x048F), (0x0494, 0x0499), (0x049C, 0x04A1), (0x04A4, 0x04AD), (0x04B4, 0x04B5), (0x04B8, 0x04B9), (0x04BC, 0x04D7), (0x04DA, 0x04E1), (0x04E4, 0x04E7), (0x04EA, 0x04ED), (0x04F0, 0x052F), (0x1C80, 0x1C8A), (0x20B4, 0x20B4), (0x2DE0, 0x2DFF), (0xA640, 0xA69F), (0xFE2E, 0xFE2F)]
+const GREEK := [(0x0370, 0x0377), (0x037A, 0x037F), (0x0384, 0x038A), (0x038C, 0x038C), (0x038E, 0x03A1), (0x03A3, 0x03FF)]
+const GREEK_EXT := [(0x1F00, 0x1FFF)]
+const HEBREW := [(0x0307, 0x0308), (0x0590, 0x05FF), (0x200C, 0x2010), (0x20AA, 0x20AA), (0x25CC, 0x25CC), (0xFB1D, 0xFB4F)]
+const ARABIC := [(0x0600, 0x06FF), (0x0750, 0x077F), (0x0870, 0x08FF), (0x200C, 0x200F), (0x204F, 0x204F), (0x2E41, 0x2E41), (0xFB50, 0xFDFF), (0xFE70, 0xFEFC)]
+const DEVANAGARI := [(0x0900, 0x097F), (0x1CD0, 0x1CF9), (0x200C, 0x200D), (0x20A8, 0x20A8), (0x20B9, 0x20B9), (0x25CC, 0x25CC), (0xA830, 0xA839), (0xA8E0, 0xA8FF)]
+
+/// The slices of `f`, `latin` first when it has any. A character in two of
+/// them (a mark every script puts on its letters) is in both.
+pub fn slices(f: font.Font) -> [..]Slice {
+	let chars := all_chars(f)
+	let scripts: [..]Script = [Script{name: "latin", ranges: owned(LATIN[..])}, Script{name: "latin-ext", ranges: owned(LATIN_EXT[..])}, Script{name: "cyrillic", ranges: owned(CYRILLIC[..])}, Script{name: "cyrillic-ext", ranges: owned(CYRILLIC_EXT[..])}, Script{name: "greek", ranges: owned(GREEK[..])}, Script{name: "greek-ext", ranges: owned(GREEK_EXT[..])}, Script{name: "vietnamese", ranges: owned(VIETNAMESE[..])}, Script{name: "hebrew", ranges: owned(HEBREW[..])}, Script{name: "arabic", ranges: owned(ARABIC[..])}, Script{name: "devanagari", ranges: owned(DEVANAGARI[..])}]
+	let mut out: [..]Slice
+	let mut placed: map[i64]bool = {}
+	for i in 0..len(scripts) {
+		let mut mine: [..]i64
+		let mut alone := 0
+		for c in chars {
+			if within(scripts[i].ranges, c) {
+				mine.append(c)
+				alone += if elsewhere(scripts[..], i, c) { 0 } else { 1 }
+			}
+		}
+		// (The few signs a font borrows, a `μ`: no slice for them.)
+		if alone < LEAST {
+			continue
+		}
+		for c in mine {
+			placed[c] = true
+		}
+		out.append(Slice{name: scripts[i].name, chars: mine})
+	}
+	let mut rest: [..]i64
+	for c in chars {
+		if not (c in placed) {
+			rest.append(c)
+		}
+	}
+	if len(rest) > 0 {
+		out.append(Slice{name: "rest", chars: rest})
+	}
+	out
+}
+
+fn owned(ranges: [](i64, i64)) -> [..](i64, i64) {
+	let mut out: [..](i64, i64)
+	out.append_all(ranges)
+	out
+}
+
+fn within(ranges: [](i64, i64), c: i64) -> bool {
+	for r in ranges {
+		if c >= r.0 and c <= r.1 {
+			return true
+		}
+	}
+	false
+}
+
+fn elsewhere(scripts: []Script, but: i64, c: i64) -> bool {
+	for i in 0..len(scripts) {
+		if i != but and within(scripts[i].ranges, c) {
+			return true
+		}
+	}
+	false
+}
+
+/// Every character `f` has a glyph for.
+pub fn all_chars(f: font.Font) -> [..]i64 {
+	let mut out: [..]i64
+	for c in 0..0x323B0 {
+		// (Surrogates are no characters.)
+		if c >= 0xD800 and c < 0xE000 {
+			continue
+		}
+		if let g := f.glyph(c) {
+			if g > 0 {
+				out.append(c)
+			}
+		}
+	}
+	out
+}
+
+/// `U+20-7e, U+131`: `chars` (in order) as CSS writes them.
+pub fn ranges(chars: []i64) -> str {
+	let mut out: [..]str
+	let mut i := 0
+	while i < len(chars) {
+		let mut j := i
+		while j + 1 < len(chars) and chars[j + 1] == chars[j] + 1 {
+			j += 1
+		}
+		out.append(if i == j { "U+{chars[i]:x}" } else { "U+{chars[i]:x}-{chars[j]:x}" })
+		i = j + 1
+	}
+	out.join(", ")
+}
+
+// --- Tests ---------------------------------------------------------------------------
+
+test "ranges: runs and single ones" {
+	assert(ranges([0x20, 0x21, 0x22, 0x2bb, 0x401]) == "U+20-22, U+2bb, U+401" and ranges([]) == "")
+}
+
+test "slices: Latin first, Uzbek in one of each alphabet, none lost" {
+	let f := font.regular()
+	let ss := slices(f)
+	assert(ss[0].name == "latin")
+	let mut seen: map[i64]bool = {}
+	for s in ss {
+		for c in s.chars {
+			seen[c] = true
+		}
+	}
+	let had := len(all_chars(f))
+	let now := len(seen)
+	assert(now == had)
+	for s in ss {
+		if s.name == "latin" {
+			for c in "oʻzbek gʻisht" {
+				assert(s.chars.contains(c as i64))
+			}
+		}
+		if s.name == "cyrillic" {
+			for c in "ЎзбекҒишҳқ" {
+				assert(s.chars.contains(c as i64))
+			}
+		}
+	}
+}

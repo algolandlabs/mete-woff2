@@ -1,0 +1,195 @@
+// reach.mete — the glyphs a text of some characters may come to show: those
+// its characters have, and what the font's substitutions (GSUB: `fi`, a
+// letter's form in a language, small capitals) make of them.
+//
+// Every substitution is taken as possible, whatever its context and feature:
+// one glyph too many is some bytes, one too few a hole in a word.
+
+const std := @import("std")
+const font := std.font
+const read := font.read
+
+// Where GSUB is, and what is reached.
+struct Reach {
+	d: [..]u8
+	at: i64
+	keep: [..]bool
+	changed: bool = false
+
+	fn add(mut self, g: i64) {
+		if g >= 0 and g < len(self.keep) and not self.keep[g] {
+			self.keep[g] = true
+			self.changed = true
+		}
+	}
+
+	fn has(self, g: i64) -> bool {
+		g >= 0 and g < len(self.keep) and self.keep[g]
+	}
+
+	fn u16(self, at: i64) -> i64 {
+		if read.fits(self.d[..], at, 2) { read.u16(self.d[..], at) } else { 0 }
+	}
+
+	// The glyphs of the coverage table at `at`, in its order.
+	fn covered(self, at: i64) -> [..]i64 {
+		let mut out: [..]i64
+		let n := self.u16(at + 2)
+		if self.u16(at) == 1 {
+			for i in 0..n {
+				out.append(self.u16(at + 4 + i * 2))
+			}
+			return out
+		}
+		for i in 0..n {
+			let r := at + 4 + i * 6
+			let from := self.u16(r)
+			let to := self.u16(r + 2)
+			// (A damaged table: no more than there are glyphs.)
+			if to < from or to >= len(self.keep) {
+				continue
+			}
+			for g in from..to + 1 {
+				out.append(g)
+			}
+		}
+		out
+	}
+
+	// A subtable of the kind `kind` at `at` (OpenType, GSUB).
+	fn subtable(mut self, kind: i64, at: i64) {
+		if kind == 7 {
+			// Another kind, farther than 16 bits reach.
+			if read.fits(self.d[..], at + 4, 4) and self.u16(at + 2) != 7 {
+				self.subtable(self.u16(at + 2), at + read.u32(self.d[..], at + 4))
+			}
+			return
+		}
+		// (Of a context, kinds 5 and 6, the lookups it names are lookups of
+		// the list too: they are taken by themselves.)
+		if kind == 5 or kind == 6 {
+			return
+		}
+		let cov := self.covered(at + self.u16(at + 2))
+		if kind == 1 and self.u16(at) == 1 {
+			let delta := self.u16(at + 4)
+			for g in cov {
+				if self.has(g) {
+					self.add((g + delta) & 0xffff)
+				}
+			}
+			return
+		}
+		if kind == 8 {
+			// The coverage, those before and after, then the outcomes.
+			let mut p := at + 4
+			p += 2 + self.u16(p) * 2
+			p += 2 + self.u16(p) * 2
+			for i in 0..len(cov) {
+				if self.has(cov[i]) {
+					self.add(self.u16(p + 2 + i * 2))
+				}
+			}
+			return
+		}
+		for i in 0..len(cov) {
+			if not self.has(cov[i]) {
+				continue
+			}
+			if kind == 1 {
+				self.add(self.u16(at + 6 + i * 2))
+				continue
+			}
+			let set := at + self.u16(at + 6 + i * 2)
+			let n := self.u16(set)
+			for k in 0..n {
+				if kind == 2 or kind == 3 {
+					self.add(self.u16(set + 2 + k * 2))
+				} else if kind == 4 {
+					// A ligature: when all of its parts are there.
+					let l := set + self.u16(set + 2 + k * 2)
+					let mut all := true
+					for c in 1..self.u16(l + 2) {
+						all = all and self.has(self.u16(l + 2 + c * 2))
+					}
+					if all {
+						self.add(self.u16(l))
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Which glyphs of `f` a text of the glyphs `from` may show (0, the missing
+/// one, always), the parts of composite ones too.
+pub fn reached(f: font.Font, from: []i64) -> [..]bool {
+	let mut r := Reach{d: f.bytes().clone(), at: 0, keep: []}
+	for _ in 0..f.glyph_count {
+		r.keep.append(false)
+	}
+	r.add(0)
+	for g in from {
+		r.add(g)
+	}
+	if let t := f.table("GSUB") {
+		let list := t.0 + r.u16(t.0 + 8)
+		// A chain of substitutions ends by itself; each round adds a glyph.
+		r.changed = true
+		while r.changed {
+			r.changed = false
+			for i in 0..r.u16(list) {
+				let l := list + r.u16(list + 2 + i * 2)
+				for k in 0..r.u16(l + 4) {
+					r.subtable(r.u16(l), l + r.u16(l + 6 + k * 2))
+				}
+			}
+		}
+	}
+	if not f.cff {
+		parts(f, r.keep)
+	}
+	r.keep
+}
+
+const ARG_WORDS := 0x0001
+const HAVE_SCALE := 0x0008
+const MORE := 0x0020
+const HAVE_XY_SCALE := 0x0040
+const HAVE_2X2 := 0x0080
+
+/// How long a component of a composite glyph is, by its flags.
+pub fn part_size(flags: i64) -> i64 {
+	4 + (if flags & ARG_WORDS != 0 { 4 } else { 2 }) + if flags & HAVE_SCALE != 0 { 2 } else if flags & HAVE_XY_SCALE != 0 { 4 } else if flags & HAVE_2X2 != 0 { 8 } else { 0 }
+}
+
+// The glyphs composite ones are made of.
+fn parts(f: font.Font, keep: mut [..]bool) {
+	let d := f.bytes()
+	let mut work: [..]i64
+	for g in 0..len(keep) {
+		if keep[g] {
+			work.append(g)
+		}
+	}
+	while len(work) > 0 {
+		let g := work.pop()
+		let at, n := f.glyf_range(g)
+		if n < 10 or read.i16(d, at) >= 0 {
+			continue
+		}
+		let mut p := at + 10
+		while p + 4 <= at + n {
+			let flags := read.u16(d, p)
+			let part := read.u16(d, p + 2)
+			if part < len(keep) and not keep[part] {
+				keep[part] = true
+				work.append(part)
+			}
+			p += part_size(flags)
+			if flags & MORE == 0 {
+				break
+			}
+		}
+	}
+}
