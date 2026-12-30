@@ -1,0 +1,33 @@
+# The order of the book (`mete doc --check`): every page but README.md.
+title = "mete-woff2"
+lang = "en"
+toc = true
+chapters = [
+	{ part = "Getting started" },
+	"guide.md",
+
+	{ part = "How to" },
+	"howto/page.md",
+	"howto/characters.md",
+	"howto/build.md",
+	"howto/untrusted.md",
+
+	{ part = "Reference" },
+	"woff2/encode.md",
+	"woff2/cut.md",
+	"woff2/slices.md",
+	"woff2/decode.md",
+	"woff2/errors.md",
+	"woff2/limits.md",
+
+	{ part = "How it works" },
+	"internals/overview.md",
+	"internals/format.md",
+	"internals/outlines.md",
+	"internals/reach.md",
+	"internals/tables.md",
+	"internals/kerning.md",
+
+	{ part = "Working on the package" },
+	"internals/testing.md",
+]

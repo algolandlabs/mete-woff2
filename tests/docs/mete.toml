@@ -1,0 +1,10 @@
+# Where the blocks of docs/ run: `TMPDIR=$PWD/tests/docs mete doc --test docs`
+# from the root. `mete doc` puts each block into a temporary folder, and
+# there `@import("woff2")` is found by this file.
+
+[package]
+name = "docs"
+version = "0.1.0"
+
+[dependencies]
+woff2 = { path = "../.." }
