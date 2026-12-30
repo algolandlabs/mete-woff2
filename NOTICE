@@ -1,0 +1,8 @@
+mete-woff2
+Copyright 2026 Ali
+
+Licensed under the Apache License, Version 2.0, with the LLVM Exceptions; see
+LICENSE.
+
+encode.mete and decode.mete follow "WOFF File Format 2.0" of the W3C. The
+ranges in slices.mete are about those by which Google Fonts serves its fonts.
