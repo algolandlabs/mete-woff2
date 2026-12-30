@@ -1,0 +1,9 @@
+# mete.lock — the repositories the build takes, their commits and contents.
+# Written by mete; keep it in version control. `mete update` asks again.
+
+
+[[package]]
+url = "https://github.com/algolandlabs/mete-brotli.git"
+tag = "v0.1.0"
+commit = "5ca14d347800cfe49f30a46436e942f1735dfc71"
+sha256 = "fd48fb781f92dfe794ba3d2b15c6098ee72bc12fef1b62fff66172fe26ae67c7"

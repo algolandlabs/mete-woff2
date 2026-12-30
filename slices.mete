@@ -10,6 +10,7 @@ const font := std.font
 
 /// A script's characters that a font has.
 pub struct Slice {
+	/// "latin", "cyrillic-ext", …, or "rest".
 	pub name: str
 	/// In order.
 	pub chars: [..]i64
@@ -100,7 +101,7 @@ fn elsewhere(scripts: []Script, but: i64, c: i64) -> bool {
 /// Every character `f` has a glyph for.
 pub fn all_chars(f: font.Font) -> [..]i64 {
 	let mut out: [..]i64
-	for c in 0..0x323B0 {
+	for c in 0..0x110000 {
 		// (Surrogates are no characters.)
 		if c >= 0xD800 and c < 0xE000 {
 			continue

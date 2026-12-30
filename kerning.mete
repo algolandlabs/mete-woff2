@@ -8,6 +8,7 @@
 
 const std := @import("std")
 const font := std.font
+const math := std.math
 const read := font.read
 const sfnt := @import("sfnt.mete")
 
@@ -18,9 +19,18 @@ struct Table {
 	live: [..]bool
 	dead: [..](i64, i64) = []
 	done: map[i64]bool = {}
+	// The lists of pairs: whether one of their first glyphs is kept, and the
+	// size of a pair.
+	sets: map[i64](bool, i64) = {}
+	// How many glyphs before each are kept.
+	before: [..]i64
 	fits: bool = true
+	// Steps left: a table made to be long to read is left as it is.
+	steps: i64 = 30000000
 
 	fn u16(mut self, at: i64) -> i64 {
+		self.steps -= 1
+		self.fits = self.fits and self.steps > 0
 		if read.fits(self.d[..], at, 2) {
 			return read.u16(self.d[..], at)
 		}
@@ -33,6 +43,7 @@ struct Table {
 	}
 
 	fn mark(mut self, kept: bool, at: i64, n: i64) {
+		self.steps -= n
 		if not read.fits(self.d[..], at, n) {
 			self.fits = false
 			return
@@ -57,10 +68,11 @@ struct Table {
 			}
 			let from := self.u16(at + 4 + i * 6)
 			let to := self.u16(at + 6 + i * 6)
-			if to >= len(self.keep) or to < from {
+			if to >= len(self.keep) or to < from or len(out) > len(self.keep) {
 				self.fits = false
 				return out
 			}
+			self.steps -= to - from
 			for g in from..to + 1 {
 				out.append(g)
 			}
@@ -71,6 +83,7 @@ struct Table {
 	// Which classes of the class table at `at` have a kept glyph (class 0:
 	// all glyphs not named; taken as kept).
 	fn classes(mut self, at: i64, count: i64) -> [..]bool {
+		self.steps -= count
 		let mut out: [..]bool
 		for i in 0..count {
 			out.append(i == 0)
@@ -90,10 +103,9 @@ struct Table {
 			let c := self.u16(r + 4)
 			let from := self.u16(r)
 			let to := self.u16(r + 2)
-			if c < count and not out[c] {
-				for g in from..to + 1 {
-					out[c] = out[c] or self.has(g)
-				}
+			if c < count and from <= to {
+				let most := len(self.keep)
+				out[c] = out[c] or self.before[math.min(to + 1, most)] > self.before[math.min(from, most)]
 			}
 		}
 		out
@@ -113,50 +125,56 @@ struct Table {
 			self.pairs(at)
 		} else if kind == 2 and form == 2 {
 			self.squares(at)
-		} else if (kind == 4 or kind == 6) and form == 1 {
-			self.anchors(at)
+		} else if kind == 3 and form == 1 {
+			// Letters joined at points. All stay, for others may share them.
+			for i in 0..self.u16(at + 4) * 2 {
+				let o := self.u16(at + 6 + i * 2)
+				self.anchor(true, at, o)
+			}
+		} else if kind >= 4 and kind <= 6 and form == 1 {
+			self.anchors(at, kind)
 		}
 	}
 
-	// Pairs by glyph: a list for each first one.
+	// Pairs by glyph: a list for each first one. Lists are shared, by the
+	// glyphs of a subtable and by subtables: here is only seen who uses them.
 	fn pairs(mut self, at: i64) {
 		let size := 2 + 2 * (ones(self.u16(at + 4)) + ones(self.u16(at + 6)))
 		let cov := self.u16(at + 2)
 		let firsts := self.covered(at + cov)
 		for i in 0..self.u16(at + 8) {
 			let set := at + self.u16(at + 10 + i * 2)
-			if set in self.done {
-				continue
-			}
 			let n := self.u16(set)
-			if i >= len(firsts) or not read.fits(self.d[..], set, 2 + n * size) {
+			let used, known := self.sets.get(set) else (false, size)
+			if i >= len(firsts) or known != size or not read.fits(self.d, set, 2 + n * size) {
 				self.fits = false
 				return
 			}
-			// (Shared: kept when any of its firsts is.)
-			let mut used := false
-			for k in 0..len(firsts) {
-				if at + self.u16(at + 10 + k * 2) == set {
-					used = used or self.has(firsts[k])
+			if not (set in self.sets) {
+				self.steps -= n * size
+			}
+			self.sets[set] = (used or self.has(firsts[i]), size)
+		}
+	}
+
+	// The pairs of the list at `set` that are kept moved together, the rest
+	// zeros.
+	fn pack(mut self, set: i64, used: bool, size: i64) {
+		let n := self.u16(set)
+		let mut to := set + 2
+		for k in 0..n {
+			let from := set + 2 + k * size
+			let second := self.u16(from)
+			if used and self.has(second) {
+				for b in 0..size {
+					self.d[to + b] = self.d[from + b]
 				}
+				to += size
 			}
-			self.done[set] = true
-			// Those kept moved together, the rest zeros.
-			let mut to := set + 2
-			for k in 0..n {
-				let from := set + 2 + k * size
-				let second := self.u16(from)
-				if used and self.has(second) {
-					for b in 0..size {
-						self.d[to + b] = self.d[from + b]
-					}
-					to += size
-				}
-			}
-			sfnt.set16(self.d, set, (to - set - 2) / size)
-			for b in to..set + 2 + n * size {
-				self.d[b] = 0
-			}
+		}
+		sfnt.set16(self.d, set, (to - set - 2) / size)
+		for b in to..set + 2 + n * size {
+			self.d[b] = 0
 		}
 	}
 
@@ -169,6 +187,7 @@ struct Table {
 			self.fits = false
 			return
 		}
+		self.steps -= rows * columns * size
 		let c1 := self.u16(at + 8)
 		let c2 := self.u16(at + 10)
 		let r := self.classes(at + c1, rows)
@@ -184,8 +203,9 @@ struct Table {
 		}
 	}
 
-	// Marks and the letters (or marks) they sit on: points of each.
-	fn anchors(mut self, at: i64) {
+	// Marks and what they sit on, letters (kind 4), ligatures (5) or marks (6):
+	// points of each.
+	fn anchors(mut self, at: i64, kind: i64) {
 		let marks_at := self.u16(at + 2)
 		let bases_at := self.u16(at + 4)
 		let marks := self.covered(at + marks_at)
@@ -195,20 +215,34 @@ struct Table {
 		let bs := at + self.u16(at + 10)
 		for i in 0..self.u16(ms) {
 			let o := self.u16(ms + 4 + i * 4)
+			// (A mark must have a point: one not needed is at 0, 0.)
+			self.mark(true, ms + o, 2)
 			self.anchor(i < len(marks) and self.has(marks[i]), ms, o)
 		}
 		for i in 0..self.u16(bs) {
 			let kept := i < len(bases) and self.has(bases[i])
-			for c in 0..classes {
-				let place := bs + 2 + (i * classes + c) * 2
-				let o := self.u16(place)
-				if o == 0 {
-					continue
-				}
-				self.anchor(kept, bs, o)
-				if not kept {
-					sfnt.set16(self.d, place, 0)
-				}
+			if kind == 5 {
+				// A row of points for each part of the ligature.
+				let l := bs + self.u16(bs + 2 + i * 2)
+				let parts := self.u16(l)
+				self.points(kept, l, l + 2, parts * classes)
+			} else {
+				self.points(kept, bs, bs + 2 + i * classes * 2, classes)
+			}
+			if not self.fits {
+				return
+			}
+		}
+	}
+
+	// `n` places of points at `at`, told from `from`.
+	fn points(mut self, kept: bool, from: i64, at: i64, n: i64) {
+		self.mark(kept, at, n * 2)
+		for i in 0..n {
+			let o := self.u16(at + i * 2)
+			self.anchor(kept, from, o)
+			if not self.fits {
+				return
 			}
 		}
 	}
@@ -238,7 +272,11 @@ pub fn cut(gpos: own [..]u8, keep: []bool) -> [..]u8 {
 	for _ in gpos {
 		live.append(false)
 	}
-	let mut t := Table{d: gpos.clone(), keep: keep.clone(), live: live}
+	let mut before: [..]i64 = [..][0]
+	for g in 0..len(keep) {
+		before.append(before[g] + if keep[g] { 1 } else { 0 })
+	}
+	let mut t := Table{d: gpos.clone(), keep: keep.clone(), live: live, before: before}
 	let list := t.u16(8)
 	for i in 0..t.u16(list) {
 		let l := list + t.u16(list + 2 + i * 2)
@@ -246,7 +284,13 @@ pub fn cut(gpos: own [..]u8, keep: []bool) -> [..]u8 {
 			let kind := t.u16(l)
 			let place := t.u16(l + 6 + k * 2)
 			t.subtable(kind, l + place)
+			if not t.fits {
+				return gpos
+			}
 		}
+	}
+	for set, use_ in t.sets.clone() {
+		t.pack(set, use_.0, use_.1)
 	}
 	if not t.fits {
 		return gpos
@@ -259,4 +303,64 @@ pub fn cut(gpos: own [..]u8, keep: []bool) -> [..]u8 {
 		}
 	}
 	t.d
+}
+
+// --- Tests ---------------------------------------------------------------------------
+
+// A GPOS of one lookup of the kind `kind`, its subtables one after another
+// from byte 26 + 2 a subtable (numbers of 16 bits).
+fn table_of(kind: i64, places: []i64, body: []i64) -> [..]u8 {
+	let mut out: [..]u8
+	for v in [1, 0, 0, 0, 10, 1, 4, kind, 0, len(places)] {
+		sfnt.put16(out, v)
+	}
+	for p in places {
+		sfnt.put16(out, p)
+	}
+	for v in body {
+		sfnt.put16(out, v)
+	}
+	out
+}
+
+fn numbers(d: []u8, from: i64) -> [..]i64 {
+	let mut out: [..]i64
+	let mut at := from
+	while at < len(d) {
+		out.append(read.u16(d, at))
+		at += 2
+	}
+	out
+}
+
+test "a list of pairs that two subtables share stays when either needs it" {
+	// Two of format 1, glyph 1 and glyph 2, both with the list at the end:
+	// before glyph 3 by 30, before glyph 4 by 40.
+	let one := [1, 12, 4, 0, 1, 36, 1, 1, 1]
+	let two := [1, 12, 4, 0, 1, 18, 1, 1, 2]
+	let list := [2, 3, 30, 4, 40]
+	let mut body: [..]i64
+	body.append_all(one)
+	body.append_all(two)
+	body.append_all(list)
+	let d := table_of(2, [10, 28], body)
+	for keep in [[false, true, false, false, true], [false, false, true, false, true]] {
+		assert(numbers(cut(d.clone(), keep), 24 + 36) == [1, 4, 40, 0, 0])
+	}
+	assert(numbers(cut(d.clone(), [false, false, false, true, true]), 24 + 36) == [0, 0, 0, 0, 0])
+	assert(cut(d.clone(), [true, true, true, true, true]) == d)
+}
+
+test "a mark not kept has a point still, a letter's is gone" {
+	// Marks 1 and 2 (class 0) on the letters 3 and 4.
+	let body := [1, 12, 20, 1, 28, 50, 1, 2, 1, 2, 1, 2, 3, 4, 2, 0, 10, 0, 16, 1, 7, 7, 1, 8, 8, 2, 6, 12, 1, 9, 9, 1, 11, 11]
+	let d := table_of(4, [8], body)
+	let got := numbers(cut(d.clone(), [false, true, false, true, false]), 22)
+	assert(got == [1, 12, 20, 1, 28, 50, 1, 2, 1, 2, 1, 2, 3, 4, 2, 0, 10, 0, 16, 1, 7, 7, 1, 0, 0, 2, 6, 0, 1, 9, 9, 0, 0, 0])
+}
+
+test "a table that is not whole, or made to take long, stays as it is" {
+	let short := table_of(2, [10], [1, 12, 4, 0, 900, 36])
+	assert(cut(short.clone(), [true, false]) == short)
+	assert(cut([..][1, 2, 3], [true]) == [1, 2, 3])
 }

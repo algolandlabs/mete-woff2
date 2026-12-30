@@ -4,6 +4,34 @@
 const std := @import("std")
 const font := std.font
 const read := font.read
+const math := std.math
+
+/// What a font file of TrueType outlines begins with.
+pub const TRUETYPE := 0x00010000
+/// And one of CFF outlines: "OTTO".
+pub const CFF := 0x4F54544F
+
+/// The tables that have a number of their own in WOFF2 (4.1, "Known Table
+/// Tags"): their places here.
+pub const KNOWN := ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT", "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea", "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH", "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar", "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar", "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop", "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"]
+
+// The flags of a component of a composite glyph (OpenType, `glyf`).
+const ARG_WORDS := 0x0001
+const HAVE_SCALE := 0x0008
+/// Another component follows.
+pub const MORE := 0x0020
+const HAVE_XY_SCALE := 0x0040
+const HAVE_2X2 := 0x0080
+/// Instructions follow the components.
+pub const HAVE_INSTRUCTIONS := 0x0100
+
+/// How long a component of a composite glyph is, by its flags.
+pub fn part_size(flags: i64) -> i64 {
+	4 + (if flags & ARG_WORDS != 0 { 4 } else { 2 }) + if flags & HAVE_SCALE != 0 { 2 } else if flags & HAVE_XY_SCALE != 0 { 4 } else if flags & HAVE_2X2 != 0 { 8 } else { 0 }
+}
+
+/// The longest `glyf` that a `loca` of 16 bits reaches (it counts in twos).
+pub const SHORT_MOST := 0x1FFFE
 
 /// A table and its name.
 pub struct Table {
@@ -11,22 +39,41 @@ pub struct Table {
 	pub data: [..]u8
 }
 
+/// Whether the outlines of `f` are, all together, not much more than the file
+/// has. In a damaged one every glyph may claim the whole of `glyf`.
+pub fn sound(f: font.Font) -> bool {
+	let mut sum := 0
+	for g in 0..f.glyph_count {
+		sum += f.glyf_range(g).1
+	}
+	sum <= 2 * len(f.bytes())
+}
+
 /// The names of `f`'s tables, in its order.
 pub fn tags(f: font.Font) -> [..]str {
 	let d := f.bytes()
 	let mut out: [..]str
-	if not read.fits(d, 0, 12) {
+	if read.tag(d, 0) != "ttcf" {
+		names(f, 0, out)
 		return out
 	}
-	for i in 0..read.u16(d, 4) {
-		if read.fits(d, 12 + 16 * i, 16) {
-			let t := read.tag(d, 12 + 16 * i)
-			if f.has(t) and not out.contains(t) {
-				out.append(t)
-			}
-		}
+	// (A face of a collection does not tell which it is: those of its names
+	// that any face has.)
+	for i in 0..math.min(read.u32(d, 8), len(d) / 4) {
+		names(f, read.u32(d, 12 + 4 * i), out)
 	}
 	out
+}
+
+// The names in the directory at `at` that `f` has, added to `out`.
+fn names(f: font.Font, at: i64, out: mut [..]str) {
+	let d := f.bytes()
+	for i in 0..read.u16(d, at + 4) {
+		let t := read.tag(d, at + 12 + 16 * i)
+		if t != "" and f.has(t) and not out.contains(t) {
+			out.append(t)
+		}
+	}
 }
 
 /// `f`'s table `tag`, empty when it has none.
@@ -79,13 +126,14 @@ fn checksum(b: []u8) -> i64 {
 	sum & 0xffffffff
 }
 
-/// The file of `tables` (sorted here by name, as the format asks).
-pub fn file(tables: own [..]Table, cff: bool) -> [..]u8 {
+/// The font file of `tables` (sorted here by name, as the format asks) that
+/// begins with `version`.
+pub fn file(tables: own [..]Table, version: i64) -> [..]u8 {
 	let mut ts := tables
 	ts.sort_by(fn(a: Table, b: Table) -> Order { a.tag.cmp(b.tag) })
 	let n := len(ts)
 	let mut out: [..]u8
-	put32(out, if cff { 0x4F54544F } else { 0x00010000 })
+	put32(out, version)
 	put16(out, n)
 	let mut pow := 1
 	let mut log := 0

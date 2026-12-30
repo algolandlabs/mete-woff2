@@ -10,20 +10,20 @@ const font := std.font
 const read := font.read
 const brotli := @import("brotli")
 const cutter := @import("cut.mete")
-const reach := @import("reach.mete")
+const decoder := @import("decode.mete")
 const sfnt := @import("sfnt.mete")
 
-// The tables with a number of their own (4.1, "Known Table Tags").
-const KNOWN := ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT", "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea", "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH", "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar", "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar", "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop", "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"]
-
-/// `bytes` as WOFF2; empty when it is no font of one face.
-pub fn encode(bytes: []u8) -> [..]u8 {
-	let f := font.parse(bytes) else {
+/// The font file `bytes` (TTF, OTF; of a collection face `index`) as WOFF2;
+/// empty when it is no font.
+pub fn encode(bytes: []u8, index: i64 = 0) -> [..]u8 {
+	let f := font.parse_at(bytes, index) else {
 		return []
 	}
+	let outlines := outlines(f)
 	// In the file's order by name, `loca` right after `glyf`.
 	let mut names: [..]str
 	for t in sfnt.tags(f) {
+		// (A signature is of the file as it was.)
 		if t != "DSIG" and t != "loca" {
 			names.append(t)
 		}
@@ -35,41 +35,47 @@ pub fn encode(bytes: []u8) -> [..]u8 {
 	// The size of the font it will be again.
 	let mut whole := 12
 	for t in names {
+		if t == "glyf" {
+			entry(dir, t, outlines.way, outlines.glyf)
+			if outlines.way == 0 {
+				base128(dir, len(outlines.data))
+			}
+			entry(dir, "loca", outlines.way, outlines.loca)
+			if outlines.way == 0 {
+				base128(dir, 0)
+			}
+			data.append_all(outlines.data)
+			count += 2
+			whole += 32 + round4(outlines.glyf) + round4(outlines.loca)
+			continue
+		}
 		let mut body := sfnt.table(f, t)
-		let size := len(body)
-		count += 1
-		whole += 16 + (size + 3) / 4 * 4
 		if t == "head" {
 			// (Bit 11: it was changed without loss.)
 			sfnt.set16(body, 16, read.u16(body, 16) | 0x0800)
-		}
-		if t == "glyf" {
-			let loca := len(sfnt.table(f, "loca"))
-			if let apart := taken_apart(f) {
-				entry(dir, t, 0, size)
-				base128(dir, len(apart))
-				entry(dir, "loca", 0, loca)
-				base128(dir, 0)
-				data.append_all(apart)
-			} else {
-				// (Outlines out of the ordinary: as they are.)
-				entry(dir, t, 3, size)
-				entry(dir, "loca", 3, loca)
-				data.append_all(body)
-				data.append_all(sfnt.table(f, "loca"))
+			if not f.cff {
+				sfnt.set16(body, 50, if outlines.long { 1 } else { 0 })
 			}
-			count += 1
-			whole += 16 + (loca + 3) / 4 * 4
-			continue
 		}
-		entry(dir, t, 0, size)
+		count += 1
+		if t == "hmtx" {
+			if let less := spaceless(body, read.u16(sfnt.table(f, "hhea"), 34), outlines.left) {
+				entry(dir, t, 1, len(body))
+				base128(dir, len(less))
+				whole += 16 + round4(len(body))
+				data.append_all(less)
+				continue
+			}
+		}
+		entry(dir, t, 0, len(body))
+		whole += 16 + round4(len(body))
 		data.append_all(body)
 	}
 	let packed := brotli.encode(data)
 	let mut out: [..]u8
 	out.append_all("wOF2".bytes())
-	sfnt.put32(out, if f.cff { 0x4F54544F } else { 0x00010000 })
-	let total := (48 + len(dir) + len(packed) + 3) / 4 * 4
+	sfnt.put32(out, if f.cff { sfnt.CFF } else { sfnt.TRUETYPE })
+	let total := round4(48 + len(dir) + len(packed))
 	sfnt.put32(out, total)
 	sfnt.put16(out, count)
 	sfnt.put16(out, 0)
@@ -88,10 +94,88 @@ pub fn encode(bytes: []u8) -> [..]u8 {
 	out
 }
 
+fn round4(n: i64) -> i64 {
+	(n + 3) / 4 * 4
+}
+
+// `glyf` and `loca` as the stream has them.
+struct Packed {
+	data: [..]u8
+	// 0: taken apart, 3: as they are.
+	way: i64
+	// The sizes that the tables will have, and which `loca` it is.
+	glyf: i64
+	loca: i64
+	long: bool
+	// The least x of each glyph; empty when they are as they are.
+	left: [..]i64 = []
+}
+
+// `hmtx` without the spaces at the left that are the least x of the outlines
+// (5.4), those of the glyphs with a width and those of the rest apart; none
+// when neither are.
+fn spaceless(d: []u8, wide: i64, left: []i64) -> ?[..]u8 {
+	let n := len(left)
+	if n == 0 or wide < 1 or wide > n or len(d) != wide * 4 + (n - wide) * 2 {
+		return none
+	}
+	let place := fn(g: i64) -> i64 { if g < wide { g * 4 + 2 } else { wide * 4 + (g - wide) * 2 } }
+	let mut first := true
+	let mut rest := true
+	for g in 0..n {
+		if read.u16(d, place(g)) != left[g] {
+			if g < wide {
+				first = false
+			} else {
+				rest = false
+			}
+		}
+	}
+	if not first and not rest {
+		return none
+	}
+	let mut out: [..]u8 = [..][(if first { 1 } else { 0 }) | if rest { 2 } else { 0 }]
+	for g in 0..wide {
+		sfnt.put16(out, read.u16(d, g * 4))
+	}
+	for g in 0..n {
+		if g < wide and not first or g >= wide and not rest {
+			sfnt.put16(out, read.u16(d, place(g)))
+		}
+	}
+	out
+}
+
+// The outlines of `f`, taken apart when they can be. A reader writes them
+// anew, in more bytes than some fonts do, and makes room by the sizes that
+// are told here: so they are put together again to know those.
+fn outlines(f: font.Font) -> Packed {
+	let long := read.u16(sfnt.table(f, "head"), 50) != 0
+	if not f.has("glyf") {
+		return Packed{data: [..][], way: 3, glyf: 0, loca: 0, long: long}
+	}
+	if let apart := taken_apart(f) {
+		let mut data := apart
+		if let back := decoder.outlines_of(data) {
+			return Packed{data: data, way: 0, glyf: len(back.glyf), loca: len(back.loca()), long: long, left: back.left.clone()}
+		}
+		// (Too long now for places of 16 bits.)
+		sfnt.set16(data, 6, 1)
+		if let back := decoder.outlines_of(data) {
+			return Packed{data: data, way: 0, glyf: len(back.glyf), loca: len(back.loca()), long: true, left: back.left.clone()}
+		}
+	}
+	let glyf := sfnt.table(f, "glyf")
+	let loca := sfnt.table(f, "loca")
+	let mut data := glyf.clone()
+	data.append_all(loca)
+	Packed{data: data, way: 3, glyf: len(glyf), loca: len(loca), long: long}
+}
+
 fn entry(dir: mut [..]u8, tag: str, transform: i64, size: i64) {
 	let mut k := 63
-	for i in 0..len(KNOWN) {
-		if KNOWN[i] == tag {
+	for i in 0..len(sfnt.KNOWN) {
+		if sfnt.KNOWN[i] == tag {
 			k = i
 		}
 	}
@@ -147,6 +231,9 @@ struct Streams {
 // `glyf` as WOFF2's streams (5.1); none when a glyph is not as it should be.
 fn taken_apart(f: font.Font) -> ?[..]u8 {
 	let n := f.glyph_count
+	if not sfnt.sound(f) {
+		return none
+	}
 	let mut s := Streams{}
 	for _ in 0..(n + 31) / 32 * 4 {
 		s.box_bits.append(0)
@@ -157,15 +244,16 @@ fn taken_apart(f: font.Font) -> ?[..]u8 {
 	let d := f.bytes()
 	for g in 0..n {
 		let at, size := f.glyf_range(g)
-		if size == 0 {
+		let count := if size == 0 { 0 } else { read.i16(d, at) }
+		if count == 0 {
+			// (Some fonts write a head for a glyph of nothing.)
 			sfnt.put16(s.contours, 0)
 			continue
 		}
 		if size < 10 or not read.fits(d, at, size) {
 			return none
 		}
-		let count := read.i16(d, at)
-		sfnt.put16(s.contours, count & 0xffff)
+		sfnt.put16(s.contours, if count < 0 { 0xffff } else { count })
 		let ok := if count < 0 { composite(s, d, at, size) } else { simple(s, d, at, size, g, count) }
 		if not ok {
 			return none
@@ -210,9 +298,9 @@ fn composite(s: mut Streams, d: []u8, at: i64, size: i64) -> bool {
 			return false
 		}
 		let flags := read.u16(d, p)
-		told = told or flags & 0x0100 != 0
-		p += reach.part_size(flags)
-		if flags & 0x0020 == 0 {
+		told = told or flags & sfnt.HAVE_INSTRUCTIONS != 0
+		p += sfnt.part_size(flags)
+		if flags & sfnt.MORE == 0 {
 			break
 		}
 	}
@@ -244,7 +332,7 @@ fn simple(s: mut Streams, d: []u8, at: i64, size: i64, g: i64, count: i64) -> bo
 	let mut n := 0
 	for i in 0..count {
 		let last := read.u16(d, p + i * 2) + 1
-		if last < n {
+		if last <= n {
 			return false
 		}
 		short(s.points, last - n)
@@ -380,11 +468,72 @@ test "numbers: in sevens, and short" {
 	assert(b == [0, 252, 255, 0, 255, 252, 254, 0, 254, 255, 253, 2, 250])
 }
 
-test "a font packed: its head, and what is no font" {
+test "a font packed and opened: the same tables, letters and size" {
 	// (Few letters: the whole font takes a debug build long.)
 	let small := try cutter.cut(font.regular(), ['A' as i64, 'b' as i64, 0xe9])
 	let w := encode(small)
-	let packed := len(w)
-	assert(w[0..4] == "wOF2".bytes()[..] and read.u32(w, 8) == packed and packed * 2 < len(small))
+	assert(w[0..4] == "wOF2".bytes()[..] and read.u32(w, 8) == len(w) and len(w) * 2 < len(small))
+	let back := try decoder.decode(w, 10000000)
+	// (Readers make room by the size told.)
+	assert(read.u32(w, 16) == len(back))
+	let a := try font.parse(small)
+	let b := try font.parse(back)
+	assert(sfnt.tags(b) == sfnt.tags(a))
+	for t in sfnt.tags(a) {
+		if not ["glyf", "loca", "head"].contains(t) {
+			assert(sfnt.table(a, t) == sfnt.table(b, t))
+		}
+	}
+	for c in ['A' as i64, 'b' as i64, 0xe9] {
+		let g := a.glyph(c) else 0
+		assert(font.outline(a, g).svg() == font.outline(b, g).svg() and not font.outline(b, g).is_empty())
+	}
+}
+
+test "hmtx packed: what the outlines tell left out" {
+	// Two glyphs with a width, one without; the spaces 5, 6, 7.
+	let d: [..]u8 = [0, 10, 0, 5, 0, 20, 0, 6, 0, 7]
+	assert((spaceless(d, 2, [5, 6, 7]) else [..][]) == [3, 0, 10, 0, 20])
+	assert((spaceless(d, 2, [5, 6, 8]) else [..][]) == [1, 0, 10, 0, 20, 0, 7])
+	assert((spaceless(d, 2, [5, 0, 7]) else [..][]) == [2, 0, 10, 0, 20, 0, 5, 0, 6])
+	assert(spaceless(d, 2, [1, 6, 1]) == none and spaceless(d, 3, [5, 6, 7]) == none and spaceless(d, 2, []) == none)
+}
+
+test "what does not open" {
 	assert(len(encode("nothing".bytes())) == 0)
+	let w := encode(try cutter.cut(font.regular(), ['i' as i64]))
+	let why := fn(d: []u8, most: i64) -> str {
+		let _ := decoder.decode(d, most) else |e| {
+			return decoder.describe(e)
+		}
+		""
+	}
+	assert(why(w, 10000000) == "" and why(w, 1000) == "the font is larger than the limit")
+	assert(why("OTTO and more".bytes(), 100) == "not a WOFF2 file")
+	assert(why(w[..len(w) - 4], 10000000) == "the WOFF2 file is damaged: its length is not the one it tells")
+	let mut other := w.clone()
+	sfnt.set32(other, 4, 0x74746366)
+	assert(why(other, 10000000) == "not supported: a collection of fonts")
+}
+
+// A font of `tables` from another.
+fn with(f: font.Font, tag: str, data: [..]u8) -> [..]u8 {
+	let mut out: [..]sfnt.Table
+	for t in sfnt.tags(f) {
+		out.append(sfnt.Table{tag: t, data: if t == tag { data.clone() } else { sfnt.table(f, t) }})
+	}
+	sfnt.file(out, sfnt.TRUETYPE)
+}
+
+test "a glyph with a head and no contours is empty, not lost" {
+	let f := try font.parse(try cutter.cut(font.regular(), ['A' as i64]))
+	// The missing glyph, 0, written as a head of nothing.
+	let mut glyf := sfnt.table(f, "glyf")
+	let _, size := f.glyf_range(0)
+	for i in 0..size {
+		glyf[i] = 0
+	}
+	let back := try font.parse(try decoder.decode(encode(with(f, "glyf", glyf)), 10000000))
+	let a := f.glyph('A' as i64) else 0
+	assert(font.outline(back, a).svg() == font.outline(f, a).svg() and font.outline(back, 0).is_empty())
 }

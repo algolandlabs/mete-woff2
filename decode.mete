@@ -1,0 +1,540 @@
+// decode.mete — a WOFF2 file back to the font it was made of (W3C, "WOFF File
+// Format 2.0").
+//
+// Input: the file's bytes, by anyone. Output: a TTF's or OTF's bytes, or what
+// is wrong; never a panic. Its tables are the same, but for the outlines: they
+// say the same in fewer bytes than some editors write.
+
+const std := @import("std")
+const font := std.font
+const read := font.read
+const brotli := @import("brotli")
+const sfnt := @import("sfnt.mete")
+
+/// Why a file does not open.
+pub error Error {
+	/// It does not begin as a WOFF2 file does.
+	NotWoff2
+	/// Something the format does not allow, and what.
+	Corrupt(why: str)
+	/// The font would be larger than was allowed.
+	TooLarge
+	/// Part of the format that is not read here, and which.
+	Unsupported(what: str)
+}
+
+/// `e` as a line for the user.
+pub fn describe(e: Error) -> str {
+	match e {
+		NotWoff2 => "not a WOFF2 file"
+		Corrupt(why) => "the WOFF2 file is damaged: {why}"
+		TooLarge => "the font is larger than the limit"
+		Unsupported(what) => "not supported: {what}"
+	}
+}
+
+// A table as the file's directory has it.
+struct Entry {
+	tag: str
+	// 0 and 3 for `glyf` and `loca`, 0 and 1 for `hmtx`: how it is written.
+	way: i64
+	// Its size in the font, and in the stream.
+	size: i64
+	packed: i64
+
+	// Whether the stream has it in another form than the font.
+	fn changed(self) -> bool {
+		if self.tag == "glyf" or self.tag == "loca" { self.way != 3 } else { self.way != 0 }
+	}
+}
+
+/// The font in the WOFF2 file `bytes`, as TTF or OTF, when it has at most
+/// `max_size` bytes.
+pub fn decode(bytes: []u8, max_size: i64) -> Error![..]u8 {
+	if read.tag(bytes, 0) != "wOF2" {
+		return Error.NotWoff2
+	}
+	if not read.fits(bytes, 0, 48) or read.u32(bytes, 8) != len(bytes) {
+		return Error.Corrupt("its length is not the one it tells")
+	}
+	let version := read.u32(bytes, 4)
+	if version == 0x74746366 {
+		return Error.Unsupported("a collection of fonts")
+	}
+	let mut c := Cursor{at: 48, end: len(bytes)}
+	let dir := try directory(bytes, c, read.u16(bytes, 12))
+	let mut size := 0
+	for e in dir {
+		size += e.packed
+	}
+	if size > max_size {
+		return Error.TooLarge
+	}
+	let packed := read.u32(bytes, 20)
+	if not read.fits(bytes, c.at, packed) {
+		return Error.Corrupt("the tables end too soon")
+	}
+	let data := brotli.decode(bytes[c.at..c.at + packed], size) else |e| {
+		return Error.Corrupt(brotli.describe(e))
+	}
+	if len(data) != size {
+		return Error.Corrupt("the tables are shorter than they should be")
+	}
+	let out := sfnt.file(try tables(dir, data), version)
+	if len(out) > max_size {
+		return Error.TooLarge
+	}
+	out
+}
+
+// The directory's `n` entries (4.1).
+fn directory(d: []u8, c: mut Cursor, n: i64) -> Error![..]Entry {
+	let mut out: [..]Entry
+	for _ in 0..n {
+		let flags := c.u8(d)
+		let k := flags & 0x3f
+		let tag := if k == 63 { read.tag(d, c.skip(4)) } else { sfnt.KNOWN[k] }
+		let way := flags >> 6
+		let size := c.base128(d)
+		let mut e := Entry{tag: tag, way: way, size: size, packed: size}
+		if e.changed() {
+			e.packed = c.base128(d)
+		}
+		if c.bad or tag == "" {
+			return Error.Corrupt("the directory")
+		}
+		if tag == "loca" {
+			// (Somewhere after `glyf`, and written the same way.)
+			let mut same := false
+			for o in out {
+				same = same or (o.tag == "glyf" and o.way == way)
+			}
+			if not same {
+				return Error.Corrupt("`loca` is not after its `glyf`")
+			}
+		}
+		if (tag == "glyf" or tag == "loca") and way != 0 and way != 3 or (tag == "loca" and way == 0 and e.packed != 0) {
+			return Error.Corrupt("`{tag}` is written in an unknown way")
+		}
+		if tag != "glyf" and tag != "loca" and way != 0 and not (tag == "hmtx" and way == 1) {
+			return Error.Corrupt("`{tag}` is written in an unknown way")
+		}
+		for o in out {
+			if o.tag == tag {
+				return Error.Corrupt("`{tag}` is there twice")
+			}
+		}
+		out.append(e)
+	}
+	out
+}
+
+// The font's tables, out of the stream `data`.
+fn tables(dir: []Entry, data: []u8) -> Error![..]sfnt.Table {
+	let mut out: [..]sfnt.Table
+	let mut outlines: ?Outlines = none
+	let mut at := 0
+	let mut metrics := -1
+	for e in dir {
+		if e.tag == "glyf" and e.changed() {
+			let o := try outlines_of(data[at..at + e.packed])
+			out.append(sfnt.Table{tag: "glyf", data: o.glyf.clone()})
+			out.append(sfnt.Table{tag: "loca", data: o.loca()})
+			outlines = o
+		} else if e.tag == "hmtx" and e.changed() {
+			metrics = len(out)
+			out.append(sfnt.Table{tag: "hmtx", data: data[at..at + e.packed].clone()})
+		} else if not e.changed() {
+			out.append(sfnt.Table{tag: e.tag, data: data[at..at + e.size].clone()})
+		}
+		at += e.packed
+	}
+	if metrics >= 0 {
+		let o := outlines else {
+			return Error.Corrupt("`hmtx` needs outlines that are not there")
+		}
+		let mut wide := 0
+		for t in out {
+			if t.tag == "hhea" {
+				wide = read.u16(t.data, 34)
+			}
+		}
+		out[metrics].data = try widths(out[metrics].data, wide, o.left)
+	}
+	out
+}
+
+// `hmtx` without the spaces at the left that are those of the outlines (5.4).
+fn widths(d: []u8, wide: i64, left: []i64) -> Error![..]u8 {
+	let mut c := Cursor{at: 0, end: len(d)}
+	let flags := c.u8(d)
+	if flags & 3 == 0 or flags > 3 or wide < 1 or wide > len(left) {
+		return Error.Corrupt("`hmtx`")
+	}
+	let first := c.skip(wide * 2)
+	let mut out: [..]u8
+	for g in 0..len(left) {
+		if g < wide {
+			sfnt.put16(out, read.u16(d, first + g * 2))
+		}
+		let told := if g < wide { flags & 1 == 0 } else { flags & 2 == 0 }
+		sfnt.put16(out, if told { c.u16(d) } else { left[g] })
+	}
+	if c.bad {
+		return Error.Corrupt("`hmtx`")
+	}
+	out
+}
+
+/// Outlines put together again from WOFF2's streams.
+pub struct Outlines {
+	/// The table `glyf`.
+	pub glyf: [..]u8
+	/// Where each glyph begins in it, and the end of the last.
+	pub places: [..]i64
+	/// Whether `loca` has places of 32 bits.
+	pub long: bool
+	/// The least x of each glyph.
+	pub left: [..]i64
+
+	/// The table `loca`.
+	pub fn loca(self) -> [..]u8 {
+		let mut out: [..]u8
+		for p in self.places {
+			if self.long { sfnt.put32(out, p) } else { sfnt.put16(out, p / 2) }
+		}
+		out
+	}
+}
+
+// A place in a piece of bytes, up to the piece's end; past it there are
+// zeros, and `bad` says so. The bytes themselves are given to each read.
+struct Cursor {
+	at: i64
+	end: i64
+	bad: bool = false
+
+	// Past `n` bytes; where they are.
+	fn skip(mut self, n: i64) -> i64 {
+		if n < 0 or n > self.end - self.at {
+			self.bad = true
+			return self.end
+		}
+		self.at += n
+		self.at - n
+	}
+
+	fn u8(mut self, d: []u8) -> i64 {
+		if self.at >= self.end {
+			self.bad = true
+			return 0
+		}
+		self.at += 1
+		d[self.at - 1] as i64
+	}
+
+	fn u16(mut self, d: []u8) -> i64 {
+		let high := self.u8(d)
+		high << 8 | self.u8(d)
+	}
+
+	fn u32(mut self, d: []u8) -> i64 {
+		let high := self.u16(d)
+		high << 16 | self.u16(d)
+	}
+
+	// `UIntBase128` (4.1): no zeros in front, at most 32 bits.
+	fn base128(mut self, d: []u8) -> i64 {
+		let mut v := 0
+		for i in 0..5 {
+			let b := self.u8(d)
+			if i == 0 and b == 0x80 {
+				self.bad = true
+			}
+			v = v << 7 | b & 0x7f
+			if b & 0x80 == 0 {
+				self.bad = self.bad or v > 0xffffffff
+				return v
+			}
+		}
+		self.bad = true
+		0
+	}
+
+	// `255UInt16` (3.1).
+	fn short(mut self, d: []u8) -> i64 {
+		let b := self.u8(d)
+		if b == 253 { self.u16(d) } else if b == 254 { self.u8(d) + 506 } else if b == 255 { self.u8(d) + 253 } else { b }
+	}
+
+	// The next `n` bytes as a piece of their own.
+	fn piece(mut self, n: i64) -> Cursor {
+		let from := self.skip(n)
+		Cursor{at: from, end: self.at}
+	}
+}
+
+// The streams that outlines are written in (5.1).
+struct Streams {
+	contours: Cursor
+	points: Cursor
+	flags: Cursor
+	glyphs: Cursor
+	composites: Cursor
+	boxes: Cursor
+	instructions: Cursor
+
+	fn bad(self) -> bool {
+		self.contours.bad or self.points.bad or self.flags.bad or self.glyphs.bad or self.composites.bad or self.boxes.bad or self.instructions.bad
+	}
+}
+
+/// `glyf` and `loca` out of WOFF2's form of them.
+pub fn outlines_of(d: []u8) -> Error!Outlines {
+	let mut c := Cursor{at: 2, end: len(d)}
+	let options := c.u16(d)
+	let n := c.u16(d)
+	let long := c.u16(d) != 0
+	let mut sizes: [7]i64
+	for i in 0..7 {
+		sizes[i] = c.u32(d)
+	}
+	let mut s := Streams{contours: c.piece(sizes[0]), points: c.piece(sizes[1]), flags: c.piece(sizes[2]), glyphs: c.piece(sizes[3]), composites: c.piece(sizes[4]), boxes: c.piece(sizes[5]), instructions: c.piece(sizes[6])}
+	let overlaps := c.at
+	if options & 1 != 0 {
+		let _ := c.skip((n + 7) / 8)
+	}
+	// Which glyphs have a box of their own, a bit for each; then the boxes.
+	let boxed := s.boxes.skip((n + 31) / 32 * 4)
+	if c.bad or s.boxes.bad {
+		return Error.Corrupt("the outlines end too soon")
+	}
+	let mut out := Outlines{glyf: [..][], places: [..][], long: long, left: [..][]}
+	for g in 0..n {
+		out.places.append(len(out.glyf))
+		let bit := 0x80 >> (g & 7)
+		let has_box := d[boxed + (g >> 3)] as i64 & bit != 0
+		let overlap := options & 1 != 0 and d[overlaps + (g >> 3)] as i64 & bit != 0
+		let count := s.contours.u16(d)
+		let at := len(out.glyf)
+		if count == 0xffff {
+			if not has_box {
+				return Error.Corrupt("glyph {g} has no box")
+			}
+			compose(d, s, out.glyf)
+		} else if count > 0 {
+			if not simple(d, s, out.glyf, count, has_box, overlap) {
+				return Error.Corrupt("glyph {g}")
+			}
+		} else if has_box {
+			return Error.Corrupt("glyph {g} is empty and has a box")
+		}
+		if s.bad() {
+			return Error.Corrupt("the outlines end too soon")
+		}
+		out.left.append(if count == 0 { 0 } else { read.u16(out.glyf, at + 2) })
+		while len(out.glyf) % 4 != 0 {
+			out.glyf.append(0)
+		}
+	}
+	out.places.append(len(out.glyf))
+	if not long and len(out.glyf) > sfnt.SHORT_MOST {
+		return Error.Corrupt("the outlines are too long for a short `loca`")
+	}
+	out
+}
+
+fn copy(out: mut [..]u8, d: []u8, c: mut Cursor, n: i64) {
+	let at := c.skip(n)
+	if not c.bad {
+		out.append_all(d[at..at + n])
+	}
+}
+
+// A glyph made of others.
+fn compose(d: []u8, s: mut Streams, out: mut [..]u8) {
+	sfnt.put16(out, 0xffff)
+	copy(out, d, s.boxes, 8)
+	let mut told := false
+	while true {
+		let flags := read.u16(d, s.composites.at)
+		copy(out, d, s.composites, sfnt.part_size(flags))
+		told = told or flags & sfnt.HAVE_INSTRUCTIONS != 0
+		if s.composites.bad or flags & sfnt.MORE == 0 {
+			break
+		}
+	}
+	if told {
+		let n := s.glyphs.short(d)
+		sfnt.put16(out, n)
+		copy(out, d, s.instructions, n)
+	}
+}
+
+// A glyph of `count` contours; false when its points are not to be.
+fn simple(d: []u8, s: mut Streams, out: mut [..]u8, count: i64, has_box: bool, overlap: bool) -> bool {
+	let at := len(out)
+	sfnt.put16(out, count)
+	for _ in 0..4 {
+		sfnt.put16(out, 0)
+	}
+	let mut n := 0
+	for _ in 0..count {
+		n += s.points.short(d)
+		sfnt.put16(out, n - 1)
+		if s.points.bad or n < 1 or n > 0x10000 {
+			return false
+		}
+	}
+	// (Each point has a byte of its own in the stream.)
+	if n > s.flags.end - s.flags.at {
+		return false
+	}
+	let mut p := Points{}
+	for _ in 0..n {
+		let x, y, on := step(d, s)
+		p.add(x, y, on)
+	}
+	let told := s.glyphs.short(d)
+	sfnt.put16(out, told)
+	copy(out, d, s.instructions, told)
+	if has_box {
+		let from := s.boxes.skip(8)
+		for i in 0..8 {
+			out[at + 2 + i] = if s.boxes.bad { 0 } else { d[from + i] }
+		}
+	} else {
+		for i in 0..4 {
+			sfnt.set16(out, at + 2 + i * 2, p.box[i])
+		}
+	}
+	p.write(out, overlap)
+	true
+}
+
+// A glyph's points as steps, and the box around them.
+struct Points {
+	xs: [..]i64 = []
+	ys: [..]i64 = []
+	on: [..]bool = []
+	x: i64 = 0
+	y: i64 = 0
+	box: [4]i64 = [i64.MAX, i64.MAX, i64.MIN, i64.MIN]
+
+	fn add(mut self, dx: i64, dy: i64, on: bool) {
+		self.xs.append(dx)
+		self.ys.append(dy)
+		self.on.append(on)
+		self.x += dx
+		self.y += dy
+		self.box[0] = if self.x < self.box[0] { self.x } else { self.box[0] }
+		self.box[1] = if self.y < self.box[1] { self.y } else { self.box[1] }
+		self.box[2] = if self.x > self.box[2] { self.x } else { self.box[2] }
+		self.box[3] = if self.y > self.box[3] { self.y } else { self.box[3] }
+	}
+
+	// Flags, those alike in a row once with their number, then the steps.
+	fn write(self, out: mut [..]u8, overlap: bool) {
+		let mut last := -1
+		let mut more := 0
+		for i in 0..len(self.xs) {
+			let mut f := if self.on[i] { 1 } else { 0 }
+			f |= axis(self.xs[i], 2, 16) | axis(self.ys[i], 4, 32)
+			if overlap and i == 0 {
+				f |= 0x40
+			}
+			if f == last and more < 255 {
+				more += 1
+				if more == 1 {
+					out[len(out) - 1] |= 8
+					out.append(0)
+				}
+				out[len(out) - 1] = more as u8
+				continue
+			}
+			out.append(f as u8)
+			last = f
+			more = 0
+		}
+		for steps in [self.xs[..], self.ys[..]] {
+			for v in steps {
+				if v != 0 and v > -256 and v < 256 {
+					out.append((if v < 0 { -v } else { v }) as u8)
+				} else if v != 0 {
+					sfnt.put16(out, v)
+				}
+			}
+		}
+	}
+}
+
+// The bits of a flag that say how step `v` is written: in a byte (`small`,
+// `same` its sign), not at all (`same`), or in two bytes.
+fn axis(v: i64, small: i64, same: i64) -> i64 {
+	if v == 0 { same } else if v > 0 and v < 256 { small | same } else if v < 0 and v > -256 { small } else { 0 }
+}
+
+// The step to the next point (5.2): dx, dy, and whether it is on the curve.
+fn step(d: []u8, s: mut Streams) -> (i64, i64, bool) {
+	let flag := s.flags.u8(d)
+	let f := flag & 0x7f
+	let on := flag & 0x80 == 0
+	let sx := if f & 1 != 0 { 1 } else { -1 }
+	let sy := if f & 2 != 0 { 1 } else { -1 }
+	let a := s.glyphs.u8(d)
+	if f < 10 {
+		return (0, sx * (((f & 14) << 7) + a), on)
+	}
+	if f < 20 {
+		return (sx * ((((f - 10) & 14) << 7) + a), 0, on)
+	}
+	if f < 84 {
+		let k := f - 20
+		return (sx * (1 + (k & 0x30) + (a >> 4)), sy * (1 + ((k & 0x0c) << 2) + (a & 15)), on)
+	}
+	let b := s.glyphs.u8(d)
+	if f < 120 {
+		let k := f - 84
+		return (sx * (1 + ((k / 12) << 8) + a), sy * (1 + (((k % 12) >> 2) << 8) + b), on)
+	}
+	let c := s.glyphs.u8(d)
+	if f < 124 {
+		return (sx * ((a << 4) + (b >> 4)), sy * (((b & 15) << 8) + c), on)
+	}
+	(sx * ((a << 8) + b), sy * ((c << 8) + s.glyphs.u8(d)), on)
+}
+
+// --- Tests ---------------------------------------------------------------------------
+
+test "steps: every form of 5.2, and the numbers" {
+	let forms: [..]([..]u8, [..]u8, i64, i64, bool) = [([..][0], [..][7], 0, -7, true), ([..][3], [..][7], 0, 263, true), ([..][0x80 | 11], [..][9], 9, 0, false), ([..][20], [..][0x12], -2, -3, true), ([..][83], [..][0xff], 64, 64, true), ([..][84 + 12 + 4 + 3], [..][1, 2], 258, 259, true), ([..][120], [..][0x12, 0x34, 0x56], -0x123, -0x456, true), ([..][127], [..][0x12, 0x34, 0x56, 0x78], 0x1234, 0x5678, true)]
+	for f in forms {
+		let mut d := f.0.clone()
+		d.append_all(f.1)
+		let nothing := Cursor{at: 0, end: 0}
+		let mut s := Streams{contours: nothing.clone(), points: nothing.clone(), flags: Cursor{at: 0, end: 1}, glyphs: Cursor{at: 1, end: len(d)}, composites: nothing.clone(), boxes: nothing.clone(), instructions: nothing.clone()}
+		let x, y, on := step(d, s)
+		assert(x == f.2 and y == f.3 and on == f.4 and not s.bad() and s.glyphs.at == len(d))
+	}
+	let d: [..]u8 = [252, 255, 0, 254, 0, 253, 2, 250, 0x92, 0xa7, 0x60, 0x80, 1]
+	let mut c := Cursor{at: 0, end: len(d)}
+	assert(c.short(d) == 252 and c.short(d) == 253 and c.short(d) == 506 and c.short(d) == 762 and c.base128(d) == 300000 and not c.bad)
+	let _ := c.base128(d)
+	assert(c.bad)
+}
+
+test "hmtx without what the outlines tell" {
+	// Two widths, three glyphs; the spaces of the first two told.
+	assert(try widths([2, 0, 10, 0, 20, 0, 1, 0, 2], 2, [5, 6, 0xffff]) == [0, 10, 0, 1, 0, 20, 0, 2, 0xff, 0xff])
+	// None told.
+	assert(try widths([3, 0, 10], 1, [5, 6]) == [0, 10, 0, 5, 0, 6])
+	let wrong: [..][..]u8 = [[..][0, 0, 10], [..][2, 0], [..][7, 0, 10]]
+	for bad in wrong {
+		let mut fails := false
+		let _ := widths(bad, 1, [5, 6]) else {
+			fails = true
+			[..][]
+		}
+		assert(fails)
+	}
+}

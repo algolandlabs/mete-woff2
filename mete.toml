@@ -1,8 +1,9 @@
-# mete-woff2 — web fonts (WOFF2) written in Mete, a font cut by scripts.
+# mete-woff2 — web fonts (WOFF2) written and read, and a font cut by scripts,
+# in Mete. Uses std and mete-brotli.
 
 [package]
 name = "woff2"
 version = "0.1.0"
 
 [dependencies]
-brotli = { path = "../mete-brotli" }
+brotli = { git = "https://github.com/algolandlabs/mete-brotli.git", tag = "v0.1.0" }

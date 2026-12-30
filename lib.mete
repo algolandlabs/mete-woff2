@@ -7,15 +7,26 @@
 //         let part := woff2.encode(try woff2.cut(f, s.chars))
 //     }
 //     let all := woff2.encode(bytes)             // or the whole font
+//     let back := try woff2.decode(all, 50000000)
 
 const std := @import("std")
 
-/// A font's file (TTF, OTF) as WOFF2; empty for what is not one.
+const decoder := @import("decode.mete")
+
+/// A font's file (TTF, OTF, a face of a TTC) as WOFF2; empty for what is not
+/// one.
 pub const encode := @import("encode.mete").encode
+/// The font in a WOFF2 file.
+pub const decode := decoder.decode
+/// Why a WOFF2 file does not open.
+pub const Error := decoder.Error
+/// The error as a line for the user.
+pub const describe := decoder.describe
 /// A font with only some characters, its kerning, ligatures and axes kept.
 pub const cut := @import("cut.mete").cut
 /// A font's characters by script, as pages need them.
 pub const slices := @import("slices.mete").slices
+/// A script's characters that a font has.
 pub const Slice := @import("slices.mete").Slice
 /// `unicode-range`'s text for characters in order.
 pub const ranges := @import("slices.mete").ranges

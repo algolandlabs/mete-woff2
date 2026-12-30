@@ -8,6 +8,7 @@
 const std := @import("std")
 const font := std.font
 const read := font.read
+const sfnt := @import("sfnt.mete")
 
 // Where GSUB is, and what is reached.
 struct Reach {
@@ -15,6 +16,8 @@ struct Reach {
 	at: i64
 	keep: [..]bool
 	changed: bool = false
+	// Steps left: of a table made to be long to read every glyph is kept.
+	steps: i64 = 30000000
 
 	fn add(mut self, g: i64) {
 		if g >= 0 and g < len(self.keep) and not self.keep[g] {
@@ -27,12 +30,13 @@ struct Reach {
 		g >= 0 and g < len(self.keep) and self.keep[g]
 	}
 
-	fn u16(self, at: i64) -> i64 {
+	fn u16(mut self, at: i64) -> i64 {
+		self.steps -= 1
 		if read.fits(self.d[..], at, 2) { read.u16(self.d[..], at) } else { 0 }
 	}
 
 	// The glyphs of the coverage table at `at`, in its order.
-	fn covered(self, at: i64) -> [..]i64 {
+	fn covered(mut self, at: i64) -> [..]i64 {
 		let mut out: [..]i64
 		let n := self.u16(at + 2)
 		if self.u16(at) == 1 {
@@ -46,9 +50,10 @@ struct Reach {
 			let from := self.u16(r)
 			let to := self.u16(r + 2)
 			// (A damaged table: no more than there are glyphs.)
-			if to < from or to >= len(self.keep) {
+			if to < from or to >= len(self.keep) or len(out) > len(self.keep) {
 				continue
 			}
+			self.steps -= to - from
 			for g in from..to + 1 {
 				out.append(g)
 			}
@@ -66,8 +71,8 @@ struct Reach {
 			return
 		}
 		// (Of a context, kinds 5 and 6, the lookups it names are lookups of
-		// the list too: they are taken by themselves.)
-		if kind == 5 or kind == 6 {
+		// the list too: they are taken by themselves. Other kinds there are not.)
+		if kind == 5 or kind == 6 or kind < 1 or kind > 8 {
 			return
 		}
 		let cov := self.covered(at + self.u16(at + 2))
@@ -103,6 +108,9 @@ struct Reach {
 			let set := at + self.u16(at + 6 + i * 2)
 			let n := self.u16(set)
 			for k in 0..n {
+				if self.steps < 0 {
+					return
+				}
 				if kind == 2 or kind == 3 {
 					self.add(self.u16(set + 2 + k * 2))
 				} else if kind == 4 {
@@ -110,7 +118,11 @@ struct Reach {
 					let l := set + self.u16(set + 2 + k * 2)
 					let mut all := true
 					for c in 1..self.u16(l + 2) {
-						all = all and self.has(self.u16(l + 2 + c * 2))
+						let part := self.u16(l + 2 + c * 2)
+						if not self.has(part) {
+							all = false
+							break
+						}
 					}
 					if all {
 						self.add(self.u16(l))
@@ -141,7 +153,12 @@ pub fn reached(f: font.Font, from: []i64) -> [..]bool {
 			for i in 0..r.u16(list) {
 				let l := list + r.u16(list + 2 + i * 2)
 				for k in 0..r.u16(l + 4) {
-					r.subtable(r.u16(l), l + r.u16(l + 6 + k * 2))
+					let kind := r.u16(l)
+					let place := r.u16(l + 6 + k * 2)
+					r.subtable(kind, l + place)
+					if r.steps < 0 {
+						return whole(f)
+					}
 				}
 			}
 		}
@@ -152,15 +169,12 @@ pub fn reached(f: font.Font, from: []i64) -> [..]bool {
 	r.keep
 }
 
-const ARG_WORDS := 0x0001
-const HAVE_SCALE := 0x0008
-const MORE := 0x0020
-const HAVE_XY_SCALE := 0x0040
-const HAVE_2X2 := 0x0080
-
-/// How long a component of a composite glyph is, by its flags.
-pub fn part_size(flags: i64) -> i64 {
-	4 + (if flags & ARG_WORDS != 0 { 4 } else { 2 }) + if flags & HAVE_SCALE != 0 { 2 } else if flags & HAVE_XY_SCALE != 0 { 4 } else if flags & HAVE_2X2 != 0 { 8 } else { 0 }
+fn whole(f: font.Font) -> [..]bool {
+	let mut out: [..]bool
+	for _ in 0..f.glyph_count {
+		out.append(true)
+	}
+	out
 }
 
 // The glyphs composite ones are made of.
@@ -186,10 +200,35 @@ fn parts(f: font.Font, keep: mut [..]bool) {
 				keep[part] = true
 				work.append(part)
 			}
-			p += part_size(flags)
-			if flags & MORE == 0 {
+			p += sfnt.part_size(flags)
+			if flags & sfnt.MORE == 0 {
 				break
 			}
 		}
 	}
+}
+
+// --- Tests ---------------------------------------------------------------------------
+
+test "a ligature needs all its letters; `fi` stays with `f` and `i`" {
+	let f := font.regular()
+	let id := fn(c: char) -> i64 { f.glyph(c as i64) else 0 }
+	let one := reached(f, [id('f')])
+	let two := reached(f, [id('f'), id('i')])
+	let count := fn(keep: []bool) -> i64 {
+		let mut n := 0
+		for k in keep {
+			n += if k { 1 } else { 0 }
+		}
+		n
+	}
+	assert(one[0] and one[id('f')] and not one[id('i')] and count(two) > count(one) + 1)
+}
+
+test "a composite glyph takes its parts along" {
+	let f := font.regular()
+	let whole := f.glyph(0xc1) else 0
+	let at, _ := f.glyf_range(whole)
+	assert(read.i16(f.bytes(), at) < 0)
+	assert(reached(f, [whole])[read.u16(f.bytes(), at + 12)])
 }

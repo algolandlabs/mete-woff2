@@ -19,16 +19,26 @@ const DROPPED := ["DSIG", "hdmx", "VDMX", "LTSH", "PCLT", "FFTM", "TTFA", "meta"
 // Tables that make glyphs of glyphs in ways not followed here.
 const WHOLE := ["COLR", "SVG ", "MATH", "morx", "mort", "CFF2", "Silf"]
 
-/// `f` with the characters `chars` only. A font of coloured glyphs or of
+/// The font file of `f` with the characters `chars` only, in any order; those
+/// it does not have are passed over. A font of coloured glyphs or of
 /// mathematics keeps every glyph.
 pub fn cut(f: font.Font, chars: []i64) -> font.FontError![..]u8 {
+	let mut sorted := chars.clone()
+	sorted.sort()
 	let mut from: [..]i64
 	let mut pairs: [..](i64, i64)
-	for c in chars {
+	for i in 0..len(sorted) {
+		let c := sorted[i]
+		if i > 0 and c == sorted[i - 1] {
+			continue
+		}
 		if let g := f.glyph(c) {
 			from.append(g)
 			pairs.append((c, g))
 		}
+	}
+	if not sfnt.sound(f) {
+		return font.FontError.Broken("loca", "glyphs that lie over one another")
 	}
 	let mut whole := false
 	for t in WHOLE {
@@ -87,7 +97,7 @@ pub fn cut(f: font.Font, chars: []i64) -> font.FontError![..]u8 {
 			out.append(sfnt.Table{tag: t, data: sfnt.table(f, t)})
 		}
 	}
-	sfnt.file(out, f.cff)
+	sfnt.file(out, if f.cff { sfnt.CFF } else { sfnt.TRUETYPE })
 }
 
 // `glyf` and `loca`, those not kept empty.
@@ -121,6 +131,8 @@ fn widths(f: font.Font, keep: []bool) -> [..]u8 {
 			// (The last width is that of all after it.)
 			if g < wide - 1 {
 				sfnt.set32(t, g * 4, 0)
+			} else {
+				sfnt.set16(t, g * 4 + 2, 0)
 			}
 		} else {
 			sfnt.set16(t, wide * 4 + (g - wide) * 2, 0)
@@ -153,6 +165,10 @@ fn variations(f: font.Font, keep: []bool) -> [..]u8 {
 	sfnt.put32(out, first + shared * axes * 2)
 	let mut body: [..]u8
 	for g in 0..n {
+		// (Damaged: each says it has all.)
+		if len(body) > 2 * len(t) {
+			return t
+		}
 		sfnt.put32(out, len(body))
 		let from := place(g)
 		let to := place(g + 1)
@@ -186,7 +202,7 @@ fn runs(pairs: [](i64, i64)) -> [..](i64, i64, i64) {
 }
 
 // Characters to glyphs: format 4 (those of 16 bits), format 12 when there are
-// others.
+// others, or more runs than format 4 has room for: then it is there alone.
 fn cmap(pairs: [](i64, i64)) -> [..]u8 {
 	let mut low: [..](i64, i64)
 	for p in pairs {
@@ -197,6 +213,9 @@ fn cmap(pairs: [](i64, i64)) -> [..]u8 {
 	let wide := len(low) < len(pairs)
 	let mut segs := runs(low)
 	segs.append((0xffff, 0xffff, 0))
+	if 16 + len(segs) * 8 > 0xffff {
+		return cmap12(pairs)
+	}
 	let n := len(segs)
 	let mut out: [..]u8
 	sfnt.put16(out, 0)
@@ -234,19 +253,35 @@ fn cmap(pairs: [](i64, i64)) -> [..]u8 {
 		sfnt.put16(out, 0)
 	}
 	if wide {
-		let all := runs(pairs)
-		sfnt.put16(out, 12)
-		sfnt.put16(out, 0)
-		sfnt.put32(out, 16 + len(all) * 12)
-		sfnt.put32(out, 0)
-		sfnt.put32(out, len(all))
-		for s in all {
-			sfnt.put32(out, s.0)
-			sfnt.put32(out, s.1)
-			sfnt.put32(out, s.2)
-		}
+		groups(out, pairs)
 	}
 	out
+}
+
+// A table of format 12 alone.
+fn cmap12(pairs: [](i64, i64)) -> [..]u8 {
+	let mut out: [..]u8
+	for v in [0, 1, 3, 10] {
+		sfnt.put16(out, v)
+	}
+	sfnt.put32(out, 12)
+	groups(out, pairs)
+	out
+}
+
+// Format 12: runs of characters.
+fn groups(out: mut [..]u8, pairs: [](i64, i64)) {
+	let all := runs(pairs)
+	sfnt.put16(out, 12)
+	sfnt.put16(out, 0)
+	sfnt.put32(out, 16 + len(all) * 12)
+	sfnt.put32(out, 0)
+	sfnt.put32(out, len(all))
+	for s in all {
+		sfnt.put32(out, s.0)
+		sfnt.put32(out, s.1)
+		sfnt.put32(out, s.2)
+	}
 }
 
 // --- Tests ---------------------------------------------------------------------------
@@ -264,4 +299,23 @@ test "a cut font: the same letters, widths and numbers, nothing else" {
 	let b := f.glyph('B' as i64) else 0
 	assert(font.outline(g, b).is_empty())
 	assert(font.measure(g, "AfiAÁ", 100.0) == font.measure(f, "AfiAÁ", 100.0))
+}
+
+test "characters in any order, twice, not in the font" {
+	let f := font.regular()
+	let a := try cut(f, ['C' as i64, 'A' as i64, 'C' as i64, 0x10ffff, -5])
+	assert(a == try cut(f, ['A' as i64, 'C' as i64]))
+	let g := try font.parse(a)
+	assert(g.glyph('A' as i64) == f.glyph('A' as i64) and g.glyph('C' as i64) == f.glyph('C' as i64))
+}
+
+test "a map of more runs than format 4 holds is of format 12" {
+	let mut pairs: [..](i64, i64)
+	for i in 0..9000 {
+		pairs.append((0x3000 + i * 2, i + 1))
+	}
+	let d := cmap(pairs)
+	assert(read.u16(d, 2) == 1 and read.u16(d, 12) == 12 and read.u32(d, 24) == 9000 and len(d) == 28 + 9000 * 12)
+	// Few: format 4 alone, as every reader knows it.
+	assert(read.u16(cmap(pairs[..5]), 12) == 4)
 }
